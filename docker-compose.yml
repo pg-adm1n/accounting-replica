@@ -1,4 +1,4 @@
-# Local Postgres for the three services (one database each). Services run with mvn spring-boot:run.
+# Local Postgres for accounting-service and gl-service (one database each). Services run with mvn spring-boot:run.
 services:
   postgres:
     image: postgres:17

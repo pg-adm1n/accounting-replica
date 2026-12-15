@@ -9,18 +9,12 @@
         <version>0.1.0-SNAPSHOT</version>
     </parent>
     <artifactId>e2e-tests</artifactId>
-    <description>Boots all three services against an embedded Postgres and drives them over HTTP.</description>
+    <description>Boots accounting-service and gl-service against an embedded Postgres and drives them over HTTP.</description>
 
     <dependencies>
         <dependency>
             <groupId>dev.replica</groupId>
             <artifactId>accounting-service</artifactId>
-            <version>${project.version}</version>
-            <scope>test</scope>
-        </dependency>
-        <dependency>
-            <groupId>dev.replica</groupId>
-            <artifactId>order-service</artifactId>
             <version>${project.version}</version>
             <scope>test</scope>
         </dependency>

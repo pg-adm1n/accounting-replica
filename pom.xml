@@ -19,7 +19,6 @@
     <modules>
         <module>common</module>
         <module>accounting-service</module>
-        <module>order-service</module>
         <module>gl-service</module>
         <module>e2e-tests</module>
     </modules>
