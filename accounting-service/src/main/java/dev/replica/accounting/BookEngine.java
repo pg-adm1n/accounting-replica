@@ -20,8 +20,8 @@ import org.springframework.web.server.ResponseStatusException;
 /**
  * Multi-PKO Book Engine with position keeping in the same transaction boundary.
  *
- * <p>"Book Engine" is Avaloq's term. Treating position keeping as its own module is this project's
- * abstraction: no public Avaloq source names a separate "Position Engine" component.
+ * <p>Position keeping is a module boundary of this project, not a separate engine of the
+ * reference platform; positions are updated in the same transaction as the journal.
  *
  * <p>Sign convention: every delta is debit-positive (DR = +amount, CR = -amount), so each
  * (refId, PKO, eventStatus) batch must net to zero on both the contractual and the actual basis.

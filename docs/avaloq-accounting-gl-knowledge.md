@@ -70,23 +70,25 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 
 | 术语 | 中文 | 含义（尽量转述） | 可信度 | 来源 |
 |---|---|---|---|---|
-| Book Engine | 记账引擎 | 生成 booking；记账对象是 position，不是 balance account | 名称已证实†；行为有佐证 | S2†, S7 |
+| Book Engine | 记账引擎 | 处理所有涉及资金变动的订单（booking order），按规则为每笔订单生成分录和对手分录；记账对象是 position，不是 balance account | 已证实 | S13, S2†, S7 |
 | Booking rule / BE_BOOK_RULE | 记账规则 | 银行实施时需要参数化的对象 | 有佐证 | S4 |
 | Position rule / BE_POS_RULE | 头寸规则 | 招聘广告列出的参数化对象；具体语义（寻户、开户还是校验）公开资料没说 | 名称有佐证，语义未证实 | S4 |
 | Event Status | 事件状态 | workflow status 对应的 event status，它的变化触发 Book Engine | 有佐证† | S9† |
 | Event Status 取值（TEMP_BOOKED / BOOKED / Reversed） | — | Gemini 给出的取值 | 未证实 | — |
 | Temporary booking | 临时记账 | 订单在 closing 前作为临时交易记账，便于审计 | 已证实† | S2† |
 | Transaction-based / Value-date-based booking | 交易制 / 起息日制记账 | 两种记账方式；起息日制下可以做重估 | 有佐证† | S9† |
-| Book Kind / CODE_BOOK_KIND | 费种标识 | 连接按笔费用计算与对手分录寻户。本项目另用金额组件表达本金和数量 | 教材已核对 | S13 第 9、21、26 页 |
+| Book Kind / CODE_BOOK_KIND | 记账类别 | 区分成交金额、税、佣金等金额成分；Cost Engine 按 book kind 算费用，派生分录的规则也按 book kind 匹配。CODE_BOOK_KIND 是一张码表，不是业务对象 | 已证实 | S13 |
 | Account Determination | 寻户 | 按抽象角色解析目标 position | 未证实 | — |
-| Primary booking | 主分录 | 系统按产品逻辑产生 | 教材已核对 | S13 第 23–24 页 |
-| Secondary / counter booking | 对手分录 | 按规则派生，费用按费种分派至目标户 | 教材已核对 | S13 第 24–28 页 |
-| Net Position | 净额头寸 | 汇集客户交易明细，汇总后归零 | 教材已核对 | S13 第 25、28 页 |
-| Rebook | 重新记账 | 目标规则变化后可重新处理原单 | 教材已核对 | S13 第 37 页 |
+| Counter booking | 对手方分录 | 派生分录的别称之一，见下一行 | 已证实 | S13 |
+| Primary / Secondary booking | 主分录 / 派生分录 | 主分录由 Avaloq 按订单类型预先定义，银行不能定制；派生分录（也叫 rule-based、derived、counter booking）从主分录派生，例如把客户承担的各项费用转入银行的收入户或过渡户，由银行在 BE_BOOK_RULE_LD 里按 book kind 配置 | 已证实 | S13 |
+| Posting difference | 过账差额 | 同一事件下的全部分录（event packets）必须借贷相等；不平时 Book Engine 会生成一笔差额分录，通常转入专门的差额账户待查，而不是拒绝订单 | 已证实 | S13 |
+| Net position | 净额头寸 | 主分录先记到一个合计为零的净额头寸，再把总额记到客户资金户；客户对账单只显示总额，费用明细另发通知单 | 已证实 | S13 |
+| Nostro / Vostro | 往账 / 来账 | 从银行视角看，nostro 是银行自己的账户（在本行或他行），vostro 是客户或他行在本行开的账户 | 已证实 | S13 |
 | Position | 头寸 | 属于一个 container，代表一种 asset 的数量 | 有佐证† | S9† |
 | Container | 容器 | position 的归属对象（例如账户） | 有佐证† | S9† |
 | Money account / Interim account | 资金户 / 过渡户 | booking 落在这两类账户上 | 有佐证† | S9† |
-| Ledger Container | 总账容器 | 容器内的头寸接受记账，归集规则关联叶子科目 | 教材已核对 | S13 第 31–38 页 |
+| Ledger Container | 总账容器 | 叶子科目和其他 balance account 上都不能直接记账，只能记到 position，所以每个叶子科目挂一个 ledger container（通常与科目同名），作为派生分录的目标账户。它和科目一起用 BALACC_LD 创建，再用 BALSTRU_RULE_LD 映射到科目 | 已证实 | S13, S7, S9† |
+| Rebook | 重新记账 | 目标规则变化后可重新处理原单 | 教材已核对 | S13 第 37 页 |
 | PKO | Position keeping occurrence | Academy 课程大纲把它列在 Book keeping 主题下；ACP 模拟题把 PKO 称为 booking dimensions | 全称已证实†，另有第三方佐证（已打开）；Gemini 说的 "Object" 错误，Gemini 复核时已认错 | S1†, S10 |
 | Multi-PKO | 多 PKO | 不同 PKO 可用于多准则。固定一一对应关系及 Tax PKO 未经证实 | 第三方佐证 | [评审第 1 节](avaloq-accounting-gl-review.md) |
 | Position keeping（PKP） | 头寸管理 | 官方课程名为 "Position- and Bookkeeping (PKP)"，头寸管理和记账在同一门课里 | 已证实† | S1† |
@@ -95,15 +97,15 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 | Position Pillar | 头寸 pillar | 计算 Balance Pillar 需要它 | 有佐证 | S6 |
 | Collateral Pillar | 抵押品 pillar | 某些情况下计算 Balance Pillar 也需要它 | 有佐证 | S6, S9† |
 | Balance Pillar | 余额 pillar | 显示余额需要它；由 Position Pillar（必要时加 Collateral Pillar）算出 | 有佐证 | S6 |
-| Balance Engine | 余额引擎 | 建好科目表，再用 BALSTRU_RULE_LD 装载 balancing 规则，就构成一个 Balance Engine | 名称已证实†；构建方式有佐证 | S2†, S6 |
+| Balance Engine | 余额引擎 | 按 balancing 规则决定哪些 position 以什么方式汇总、呈现在资产负债表上；用 BALACC_LD 建科目和 ledger container，用 BALSTRU_RULE_LD 建映射 | 已证实 | S13, S2†, S6 |
 | Balancing | 平衡 / 归集 | 按需执行，借助 balance account 对 position 做汇总和估值 | 有佐证† | S9† |
-| Balance Structure（BALSTRU） | 余额结构 / 科目表 | chart of accounts 就是这个对象（对象类型 12） | 有佐证 | S7；类型号见 S9† |
-| Balance Account（BALACC） | 余额科目 | 对象类型 13；最底层叫 leaf，其余叫 owner | 有佐证† | S9† |
-| Business Unit | 业务单元 | 一个 BU 可以有多个 balance structure | 有佐证 | S7 |
+| Balance Structure（BALSTRU） | 余额结构 / 科目表 | chart of accounts 就是这个对象；可以同时包含表内项目、表外项目和损益表 | 已证实（对象类型号 12 仍是有佐证†） | S13, S7；类型号见 S9† |
+| Balance Account（BALACC） | 余额科目 | balance structure 里的一个节点；最底层叫 leaf，没有子节点，其余叫 owner。装载时用借 / 贷标志表示余额方向：资产和费用为借，负债和收入为贷 | 已证实（对象类型号 13 仍是有佐证†） | S13, S9† |
+| Business Unit | 业务单元 | 一个 BU 可以有多个 balance structure | 已证实 | S13, S7 |
 | General Ledger | 总账 | 即 balance structure 科目树，不是独立组件 | 部分有佐证 | S7 |
 | Storno | 冲正 | ACP 模拟题里有工作流状态 "Reversed/Storno"；"禁止改删、只追加镜像分录"的机制没有出处 | 名称有佐证（已打开）；机制未证实 | S10 |
 | Reclassification（按余额正负） | 重分类 | 例如存款透支后转到资产侧 | 未证实 | — |
-| Cost Engine | 按笔计费 | 订单确认前根据业务、费种和计费基数试算 | 教材已核对 | S13 第 4–9、21 页 |
+| Cost Engine | 费用引擎 | 按 book kind 计算订单产生的各项费用，规则装载在 COST_RULE_LD；在 Book Engine 之前执行 | 已证实 | S13, S6 |
 | Fee Engine | 周期收费 | 处理按周期收取的费用和按交易计算的递延费用 | 教材已核对 | S13 第 4 页 |
 | Lot accounting | 批次核算 | FIFO、加权平均等。Avaloq 官网一则美国税务岗位招聘要求 "tax-lot accounting" 知识；Gemini 另引 card2brain 卡片（未能打开） | 弱佐证：只说明业务上需要，不说明产品如何实现 | S12 |
 | Contractual vs Actual position | 合同头寸 / 实际头寸 | 交易日口径和交割日口径 | 未证实（有佐证的是另一组相关概念：交易制 / 起息日制记账） | — |
@@ -120,14 +122,25 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 ### 3.1 Book Engine
 
 - **能确认的**：
-  - Book Engine 是官方用语，和 balance engine 集成、实时运行 [S2†]。
-  - 记账只落到 position，不直接落到 balance account [S7]。
+  - Book Engine 是官方用语，和 balance engine 集成、实时运行 [S2†, S13]。
+  - 每笔涉及资金变动的订单都由 Book Engine 处理，它为订单生成分录和对手分录 [S13]。
+  - 记账只落到 position，不直接落到 balance account [S7, S13]。
+  - 同一事件的全部分录必须借贷相等；不平时生成过账差额分录，转入差额账户待查，不拒绝订单 [S13]。
+  - 主分录由 Avaloq 预定义、不可定制；派生分录在 BE_BOOK_RULE_LD 里按 book kind 配置，主要的匹配条件是 book kind，主要的结果是目标账户 [S13]。
+  - book kind 的取值来自码表 CODE_BOOK_KIND；Cost Engine 先按 book kind 算出费用，Book Engine 再为这些费用生成派生分录 [S13]。
+  - 主分录先记到合计为零的净额头寸，再把总额记到客户资金户 [S13]。
+  - 规则改了以后，已执行的订单可以重新记账（rebook），按新规则重新生成分录 [S13]。
   - event status 变化会触发 Book Engine [S9†]。
   - BE_BOOK_RULE、BE_POS_RULE 是实施时需要参数化的对象 [S4]。
   - 有交易制和起息日制两种记账方式 [S9†]。
 - **未证实**：
-  - 通用寻户算法、幂等实现和 BE_POS_RULE_LD 的具体定义。
-- **教材补充**。S13 第 23–28 页确认主分录、规则派生的对手分录以及 `BE_BOOK_RULE_LD`。费种关联目标户。将所有业务组件统一用 `book_kind` 表示是本仓库的设计选择。
+  - 寻户（Account Determination）的机制；
+  - 幂等校验；
+  - BE_POS_RULE 的语义和 BE_POS_RULE_LD 这个名称。
+- **复刻含义**：
+  - "Book Engine 只认 position、不认科目号"和 S7、S13 一致，可以保留。
+  - 本项目的 book_kind（PRINCIPAL / FEE / QUANTITY）对应 Avaloq 的 book kind 概念，但取值是自行设计。
+  - 本项目借贷不平时直接拒绝（422），Avaloq 是生成过账差额；这是有意的简化，见第 8 节。
 
 ### 3.2 Position keeping
 
@@ -167,7 +180,11 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
   - BALSTRU_RULE_LD 把 ledger container 链接到叶子科目，而且不应从这张表删除行 [S7]。
   - Task 612 可以自动为 ledger container 插入 balancing 规则 [S9†]。
   - 任务顺序：615 Balance Account Loading → 599 Balance Structure Rule Loading → 612 → 214 Balance Sheet [S9†]。
-  - 一个 BU 可以有多个 balance structure [S7]。
+  - 一个 BU 可以有多个 balance structure [S7, S13]。
+  - 叶子科目上不能直接记账；每个叶子挂一个 ledger container，作为派生分录的目标账户。科目和 ledger container 一起用 BALACC_LD 创建，BALSTRU_RULE_LD 里的规则把 ledger container 映射到科目，可以用 API 按科目自动生成 [S13]。
+  - 已经用过的科目不能删除，只能关闭 [S13]。
+  - balance structure 可以同时包含表内项目、表外项目和损益表 [S13]。
+  - 资产负债表报表是 Task 214 [S13]。
 - 第三方咨询公司页面还列出 `balstru_map_rule_ld`、`balstru_trx_rule_ld` 两个装载表，含义不明 [S5†]。
 - **未证实**：
   - 按余额正负重分类；
@@ -224,22 +241,22 @@ S13 第 4–9、15、21 页确认按笔计费规则通过 `COST_RULE_LD` 装载�
 |---|---|---|---|
 | BALSTRU | Balance structure，即科目表对象（类型 12） | 有佐证 | S4, S7, S9† |
 | BALACC | Balance account（类型 13，分 leaf 和 owner） | 有佐证 | S4, S9† |
-| BALACC_LD | 科目和总账容器装载 | 教材已核对 | S13 |
-| BALSTRU_RULE_LD | 总账容器与叶子科目的映射 | 教材已核对 | S13 |
+| BALACC_LD | 科目装载表，同时可以创建对应的 ledger container；支持新增、修改、删除（仅限未使用）和关闭 | 已证实 | S13, S6, S5† |
+| BALSTRU_RULE_LD | balancing 规则装载表，把 ledger container 链接到 leaf；不应删除行 | 已证实 | S13, S6, S7 |
 | balstru_map_rule_ld / balstru_trx_rule_ld | 规则装载表，含义不明 | 有佐证†（仅咨询公司页面摘要） | S5† |
 | balstru#.put | 创建 balance structure 的 API（Gemini 写的 "k." 前缀未证实） | 有佐证† | S9† |
 | BE_BOOK_RULE | 记账规则对象 | 有佐证 | S4 |
 | BE_POS_RULE | 头寸相关规则对象（语义未证实） | 有佐证 | S4 |
 | VAT_SET_RULE | 增值税相关规则对象 | 有佐证 | S4 |
-| BE_BOOK_RULE_LD | 对手分录规则装载表 | 教材已核对 | S13 第 26–27 页 |
+| BE_BOOK_RULE_LD | 派生分录规则装载表，按 book kind 匹配，指定目标账户 | 已证实 | S13 |
 | BE_POS_RULE_LD / BE_ASSET_MAP_RULE_LD | 规则装载表 | 未证实 | — |
 | COST_RULE | 由 Cost Engine 评估的费用规则 | 有佐证 | S6 |
-| COST_RULE_LD 及其字段 | 按笔费用规则装载 | 教材已核对 | S13 |
-| CODE_BOOK_KIND | 费种代码表 | 教材已核对 | S13 |
+| COST_RULE_LD | 费用规则装载表（字段细节本文不展开） | 已证实 | S13 |
+| CODE_BOOK_KIND | 记账类别码表 | 已证实 | S13 |
 | obj_bp / doc_bp / mem_doc_bp / dtm_doc_stex | 不同层的 DDIC 示例 | 有佐证 | S6, S7 |
 | OBJ_POS | 访问 position 的 DDIC | 未证实（与 obj_xx 命名规律一致） | — |
 | POS_SERPIL | 据称是 position value 历史表 | 未证实（两次搜索都没找到 ChatGPT 说的 2016 年 Stack Overflow 问答） | — |
-| Task 615 / 599 / 612 / 214 | Balance Account Loading / Balance Structure Rule Loading / 按 Balance Account 生成 Structure Rule / Balance Sheet | 有佐证† | S9† |
+| Task 615 / 599 / 612 / 214 | Balance Account Loading / Balance Structure Rule Loading / 按 Balance Account 生成 Structure Rule / Balance Sheet | 214 已证实；其余有佐证† | S13（214）, S9† |
 | Task 598 "Booking Rule Loading" | Gemini 的说法 | 未证实 | — |
 | Task 128 / 130 / 576 / 838 | Bookings / Position Turnover List / Position Pillar Calculation / Position List | 未证实（Coggle 未打开） | — |
 | *_LD 装载表到运行时规则的两层结构 | 规则先写装载表，再由装载任务生效 | 有佐证 | S6, S9† |
@@ -272,7 +289,7 @@ S13 第 4–9、15、21 页确认按笔计费规则通过 `COST_RULE_LD` 装载�
 |---|---|---|---|---|
 | 1 | Position Engine 是 Avaloq 组件、头寸唯一写入口 | C | 无出处可查。它说名字是自己拼造的，与对话记录不符：它第一条回答写的是"直接复用 accounting_core_v3.py 中的 PositionEngine"，类名早于该回答 | 未证实；本项目抽象 |
 | 2 | PKO = Position Keeping Object | D | ProProfs 模拟题原文为 "Position Keeping Occurrence"，已打开核对 [S10] | 错误，以 occurrence 为准 |
-| 3 | Book Engine、Balance Engine 是官方用语 | B | 官方宣传册的措辞是 "booking and balance engine"（仍是搜索摘要 [S2†]）；"Book Engine" 的卡片原文在 card2brain，未能打开 | 维持原判 |
+| 3 | Book Engine、Balance Engine 是官方用语 | B | 官方宣传册的措辞是 "booking and balance engine"（仍是搜索摘要 [S2†]）；S13 两章即以此为题 | 已证实 [S13] |
 | 4 | Contractual / Actual 双口径 | C | — | 未证实 |
 | 5 | Storno 只追加镜像分录 | C | ProProfs 只有 "Reversed/Storno" 状态名 [S10] | 名称有佐证，机制未证实 |
 | 6 | Book Kind 对应 CODE_BOOK_KIND | B | 早期公开来源未核对 | S13 第 9 页已确认 |
@@ -281,7 +298,7 @@ S13 第 4–9、15、21 页确认按笔计费规则通过 `COST_RULE_LD` 装载�
 | 9 | 支持 Lot accounting | B | Avaloq 官网招聘页确有 "tax-lot accounting" [S12]；card2brain 未能打开 | 弱佐证 |
 | 10 | Multi-PKO 用于 Multi-GAAP 和 Tax PKO | B（Tax PKO 为 C） | card2brain 未能打开 | 未证实 |
 | 11 | Closing 前以 Temporary booking 记账 | A | 与 S2† 摘要一致，原文是 "temporary transactions" | 维持原判 |
-| 12 | Primary / Rule-based booking | B | 早期公开来源未核对 | S13 第 23–28 页已确认 |
+| 12 | Primary / Rule-based booking | B | card2brain 未能打开 | 已证实；Avaloq 的对称说法是 primary / secondary，rule-based 是 secondary 的别称 [S13] |
 
 本表记录初次调研的证据情况。S13 补充了费用、分录与科目装载的直接依据。
 
@@ -321,7 +338,7 @@ S13 第 4–9、15、21 页确认按笔计费规则通过 `COST_RULE_LD` 装载�
 | S12 | Avaloq 官网招聘 "Senior Business Analyst US Tax"：https://www.avaloq.com/careers/job-openings/senior-business-analyst-us-tax-fort-lauderdale-744000156522639 | 官方（招聘，非产品文档） | 主会话 2026-12-14 已打开 |
 | S13 | ACPC Student Book 2022-02 | 项目方提供的培训教材 | 核对第 4–9、15–16、21–38、76–81、117–119 页 |
 
-搜索结果里出现过、但没有使用的：Coggle、Docsity、Cram.com 的 Avaloq 卡片（未打开），以及 Scribd 上的 ACPC Student Book（未授权上传，刻意不用）。
+搜索结果里出现过、但没有使用的：Coggle、Docsity、Cram.com 的 Avaloq 卡片（未打开），以及 Scribd 上的 ACPC Student Book（未授权上传，不链接；同一套教材的本地副本见 S13）。
 
 ---
 
@@ -331,7 +348,10 @@ S13 第 4–9、15、21 页确认按笔计费规则通过 `COST_RULE_LD` 装载�
 |---|---|---|
 | `accounting-service` 是唯一的头寸写入方，记账只落到 position | 与 S7 一致 | 保持 |
 | `IFRS_PKO` / `LOCAL_GAAP_PKO`，一个 PKO 代表一套准则 | PKO 作为维度有依据；"一个 PKO 对应一套准则"是本项目假设 | README 已把它当作设计选择，保持；不要说这是 Avaloq 的实现 |
-| `pos_type` 经 `balstru_rule` 直接映射到叶子科目 | S13 确认总账容器映射 | M2 引入总账容器，M3 实现多科目表归集 |
+| `pos_type` 经 `balstru_rule` 直接映射到叶子科目 | Avaloq 的链路多一层 ledger container：叶子科目不能直接记账，规则把 ledger container 映射到科目 [S13] | M2 引入总账容器，M3 实现多科目表归集 |
+| 借贷不平时拒绝整笔记账（422） | Avaloq 生成过账差额分录，转入差额账户待查，不拒绝订单 [S13] | 有意的简化：复刻项目没有人工处理差额的流程，拒绝更安全；README 应标明是自行设计 |
+| GL 跳过证券头寸（托管资产不进资产负债表） | Avaloq 的 balance structure 可以包含表外项目 [S13] | 以后可以在 BALSTRU 里加表外科目来呈现托管证券（未排期） |
+| 费用直接按规则记到 FEE_INCOME 头寸 | Avaloq 先由 Cost Engine 按 book kind 算费用，再由派生分录规则记到收入户的 ledger container [S13] | 当前由上游传入，M2 计划按费种确定计费方并支持按笔计费 |
 | 按余额正负重分类（存款 ↔ 透支） | 未证实，属于通用会计做法 | 保持，并标明是自行设计 |
 | Storno 用镜像分录 | 未证实，属于通用做法 | 保持 |
 | GL 历史余额通过回放分录流水按日期重算（`asOf`） | Avaloq 用预先计算的 Pillar 快照（有佐证，细节不明） | 在逻辑上等价；数据量变大后可以引入快照，作为 Position / Balance Pillar 的对应物 |
