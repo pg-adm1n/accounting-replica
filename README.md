@@ -28,6 +28,8 @@ flowchart LR
 
 更多图（记账时序、多 PKO 扇出、GL 下钻、数据模型、Position 与 PKO 的关系）见 [docs/architecture.md](docs/architecture.md)。
 
+两个库的最终表结构合并在 [db/schema.sql](db/schema.sql)，只供阅读，不含种子数据。建库仍以各服务 `src/main/resources/db/` 下的 Flyway 迁移为准；迁移改了表结构，要同步改这个文件。
+
 ## 关键约束
 
 - **主分录与派生分录**：主分录由系统定义（`primary_rule`，银行不定制）；银行只按 book kind 配置派生分录的目标账户（`booking_rule`），每条主分录自动生成一条方向相反的派生（对冲）分录。IFRS 交易日记入过渡户的那条对冲由系统固定（`primary_rule.counter_role`），保证交割日冲掉的正是交易日记入的过渡户；派生分录不能落到客户账户、客户托管户或净额头寸上。客户现金的主分录先记到净额头寸（`ACC_NET`），再把合计记到客户账户，所以客户账户每个事件只有一行 `TOTAL`。
