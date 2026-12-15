@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1180" viewBox="0 0 1600 1180" role="img" aria-labelledby="title desc">
-<title id="title">Avaloq Accounting &amp; GL 七人分工与上下游集成路线图</title>
+<title id="title">Accounting &amp; GL 七人分工与上下游集成路线图</title>
 <desc id="desc">五名后端和两名前端分工，按阶段从左向右阅读。第 20 周计划完成单法人美元试关账。</desc>
 <style>text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",Arial,sans-serif}</style>
 <rect x="0" y="0" width="1600" height="1180" rx="0" fill="#f7f9fc"/>
 <rect x="0" y="0" width="1600" height="130" rx="0" fill="#102b46"/>
-<text x="42" y="41" font-size="19" fill="#8fdbd1" font-weight="650" text-anchor="start">AVALOQ    /    ACCOUNTING  &amp;  GL</text>
+<text x="42" y="41" font-size="19" fill="#8fdbd1" font-weight="650" text-anchor="start">ACCOUNTING  &amp;  GL</text>
 <text x="40" y="97" font-size="42" fill="white" font-weight="700" text-anchor="start">七人分工与上下游集成路线图</text>
 <text x="1558" y="58" font-size="24" fill="white" font-weight="600" text-anchor="end">5 名后端    /    2 名前端</text>
 <text x="1558" y="99" font-size="19" fill="#cee1f2" font-weight="450" text-anchor="end">每两周一个迭代   ·   周次为计划窗口</text>

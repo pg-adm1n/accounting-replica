@@ -1,13 +1,13 @@
-# Avaloq Accounting & GL Replica
+# Accounting & GL Replica
 
-参照 Avaloq 记账内核思路的复刻，只覆盖 Accounting 与 GL 领域：Java 21 + Spring Boot 4.2，两个服务通过同步 REST 通信，各用一个 Postgres 库。订单、支付等上游业务不在范围内，由调用方通过 `POST /bookings` 提交事件状态。
+本项目模拟银行核心系统的记账与总账处理。技术栈为 Java 21 + Spring Boot 4.2，两个服务通过同步 REST 通信，各用一个 Postgres 库。订单、支付等上游业务不在范围内，由调用方通过 `POST /bookings` 提交事件状态。
 最初的 Python + SQLite 单文件原型保留在 `prototype/`。
-领域知识（Gemini / ChatGPT 说法与公开资料核对、可信度标注）见 [docs/avaloq-accounting-gl-knowledge.md](docs/avaloq-accounting-gl-knowledge.md)。
+领域知识（Gemini / ChatGPT 说法与公开资料核对、可信度标注）见 [docs/accounting-gl-knowledge.md](docs/accounting-gl-knowledge.md)。
 
 **当前定位为记账原型。** IFRS 与 Local GAAP 是演示配置，PKO 与准则的对应关系由项目自行设定。`balanced=true` 仅表示根科目汇总相等且未发现未映射头寸，不能单独证明交割完成或报表可发布。
 
-- [实现评审及 7 个实测反例](docs/avaloq-accounting-gl-review.md)
-- [七人研发路线图、ACPC 记账设计与上下游联调验收](docs/avaloq-accounting-gl-roadmap.md) · [查看分工图](docs/avaloq-accounting-gl-roadmap.png)
+- [实现评审及 7 个实测反例](docs/accounting-gl-review.md)
+- [七人研发路线图、ACPC 记账设计与上下游联调验收](docs/accounting-gl-roadmap.md) · [查看分工图](docs/accounting-gl-roadmap.png)
 
 ## 服务
 
@@ -16,7 +16,7 @@
 | `accounting-service` | 8082 | Book Engine + Position keeping：PKO 路由扇出、规则展开、寻户、不可变分录、头寸、跨 PKO Storno。**头寸的唯一写入方** | `accounting` |
 | `gl-service` | 8083 | Balance Engine：按 BALSTRU 只读拉取某个 PKO 的头寸，正负重分类、科目树汇总、试算平衡；支持按日期查历史和科目下钻 | `gl` |
 
-命名说明：Book Engine、Balance Engine 是 Avaloq 官方用语；Position keeping 在 Avaloq 指头寸管理这一职能（官方课程名为 "Position- and Bookkeeping (PKP)"），公开资料里没有名为 "Position Engine" 的独立组件。本项目把头寸维护划为 accounting-service 内的一个模块边界，这是**本项目自己的抽象**，不代表 Avaloq 的组件划分。依据见 [知识文档 3.2 节](docs/avaloq-accounting-gl-knowledge.md)。
+命名说明：Book Engine、Balance Engine 是参考平台的官方用语；Position keeping 在参考平台中指头寸管理这一职能（官方课程名为 "Position- and Bookkeeping (PKP)"），公开资料里没有名为 "Position Engine" 的独立组件。本项目把头寸维护划为 accounting-service 内的一个模块边界，这是**本项目自己的抽象**，不代表参考平台的组件划分。依据见 [知识文档 3.2 节](docs/accounting-gl-knowledge.md)。
 
 ```mermaid
 flowchart LR

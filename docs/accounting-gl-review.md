@@ -1,6 +1,6 @@
-# Avaloq Accounting & GL 实现评审
+# Accounting & GL 实现评审
 
-评审基线为 2026-12-15 的 `feat/spring-microservices`，提交 `f87e59e`。范围包括 Java 两服务、公共接口、Flyway 脚本及 HTTP 端到端测试。Python 原型仅作历史参考。后续工作见[实施路线图](avaloq-accounting-gl-roadmap.md)。
+评审基线为 2026-12-15 的 `feat/spring-microservices`，提交 `f87e59e`。范围包括 Java 两服务、公共接口、Flyway 脚本及 HTTP 端到端测试。Python 原型仅作历史参考。后续工作见[实施路线图](accounting-gl-roadmap.md)。
 
 **结论：保留当前记账事务和头寸模型，暂缓用它生成正式账表。** 现有实现能演示三类业务、两套记账规则、按日回算和科目下钻。即使借贷相等，系统仍可能把未完成交割视为完成，或把取错账簿的空报表标成平衡。优先修复事件、冲正和报表完整性，再增加产品。
 
@@ -8,19 +8,19 @@
 
 | 资料与证据等级 | 这次核对到的内容 | 对本项目的影响 |
 |---|---|---|
-| [Avaloq Core Platform 产品手册，第 4–5 页](https://marketplace.oracle.com/media/154670772/other/avaloq-core-brochure-ACP.pdf#page=5) · 官方 | 统一模型展示业务伙伴、容器、头寸和资产，支持多实体、可配置工作流、实时记账与余额处理、关账前临时交易 | 可以沿用事件驱动记账和头寸归集。手册未将临时交易等同于未交割，也未规定 REST 拆分 |
-| [Avaloq Academy 课程目录](https://www.avaloq.com/_Resources/Persistent/1/5/a/e/15aefb6fb38d9e203f9332e1d936c82c4a243976/Learning-with-Avaloq-Academy.pdf) · 官方 | 定制课程列出 Cost、Book、Balance，Technical Operations 涵盖后台作业、日终处理与监控 | 费用计算、关账编排和运行监控都要排期。未取得真实作业依赖图 |
-| [Avaloq 财资、风险与合规](https://www.avaloq.com/platforms/core-platform/treasury-risk-and-compliance)及[对账岗位职责](https://www.avaloq.com/careers/job-openings/banking-specialist-reconciliations-pune-744000156462329) · 官方 | 报送支持内置能力和外部集成，运营范围涉及同业现金、证券及衍生品头寸对账 | 规划可追溯的报送数据和外部对账接口。岗位描述仅说明运营需求 |
-| [Frankfurter Bankgesellschaft 选型报道](https://www.cio.de/article/3664637/anbieterwechsel-avaloq-statt-tata.html) · 历史客户案例 | 客户提到多准则能力 | 支持把多准则列为目标，无法据此确定底层实现 |
-| [ACP 学习卡第 3 页](https://card2brain.ch/box/avaloq_acp_?max=40&offset=80)及[ACCP 学习卡](https://card2brain.ch/box/20201126_avaloq_qa) · 非官方 | 前者明确提及不同 PKO 可用不同记账逻辑支持 Multi-GAAP，也涉及 lot 和 pillar。后者描述头寸记账及 ledger container 到叶子科目的映射 | 这次找到此前笔记缺少的第三方佐证。可以试验按 PKO 分派策略和中间归集维度。一对一基数、表结构和刷新时序仍待验证 |
+| 银行核心平台产品手册，第 4–5 页 · 官方 | 统一模型展示业务伙伴、容器、头寸和资产，支持多实体、可配置工作流、实时记账与余额处理、关账前临时交易 | 可以沿用事件驱动记账和头寸归集。手册未将临时交易等同于未交割，也未规定 REST 拆分 |
+| 厂商培训课程目录 · 官方 | 定制课程列出 Cost、Book、Balance，Technical Operations 涵盖后台作业、日终处理与监控 | 费用计算、关账编排和运行监控都要排期。未取得真实作业依赖图 |
+| 财资、风险与合规产品说明及对账岗位职责 · 官方 | 报送支持内置能力和外部集成，运营范围涉及同业现金、证券及衍生品头寸对账 | 规划可追溯的报送数据和外部对账接口。岗位描述仅说明运营需求 |
+| CIO.de 的 Frankfurter Bankgesellschaft 选型报道（文章编号 3664637） · 历史客户案例 | 客户提到多准则能力 | 支持把多准则列为目标，无法据此确定底层实现 |
+| card2brain 的 ACP 学习卡第 3 页及 ACCP 学习卡 · 非官方 | 前者明确提及不同 PKO 可用不同记账逻辑支持 Multi-GAAP，也涉及 lot 和 pillar。后者描述头寸记账及 ledger container 到叶子科目的映射 | 这次找到此前笔记缺少的第三方佐证。可以试验按 PKO 分派策略和中间归集维度。一对一基数、表结构和刷新时序仍待验证 |
 
 **口径边界。** [IFRS 9 概览](https://www.ifrs.org/issued-standards/list-of-standards/ifrs-9-financial-instruments/)涵盖确认、分类、计量及减值等要求。[澳大利亚 AASB 9 附录 B3.1.3–B3.1.6](https://standards.aasb.gov.au/node/3993)举出常规金融资产买卖采用交易日或结算日会计并按分类一致应用的规则。由此不能推出所有 IFRS 业务都在交易日确认，也不能将该规则直接套到汇出或客户代管业务。外币初始折算及期末货币性项目应另行评估，参见 [IAS 21 第 21–23 段](https://www.ifrs.org/content/dam/ifrs/publications/pdf-standards/english/2024/issued/part-a/ias-21-the-effects-of-changes-in-foreign-exchange-rates.pdf?bypass=on#page=9)。种子里的 `IFRS_PKO` 和 `LOCAL_GAAP_PKO` 是演示策略，当前没有指定当地司法辖区和生效版本。
 
-本次未能直接打开 [PKP 课程页](https://avaloq.academy/en/position-and-bookkeeping-pkp/k!110496/)。公开资料不足以验证某版 Avaloq 的字段、状态枚举、PKO 数量、冲正规则、Pillar 算法或任务编号。要判断与目标实例是否等价，需要同版本配置和授权的脱敏输入、分录、头寸、日结及报表样本。
+本次未能直接打开 PKP 课程页。公开资料不足以验证目标平台特定版本的字段、状态枚举、PKO 数量、冲正规则、Pillar 算法或任务编号。要判断与目标实例是否等价，需要同版本配置和授权的脱敏输入、分录、头寸、日结及报表样本。
 
 ### 教材复核后的实现差距
 
-以下根据 ACPC Student Book 2022-02 版补充设计审查，原有实测结果仍对应 `f87e59e`。章节依据见[领域知识文档](avaloq-accounting-gl-knowledge.md)。
+以下根据 ACPC Student Book 2022-02 版补充设计审查，原有实测结果仍对应 `f87e59e`。章节依据见[领域知识文档](accounting-gl-knowledge.md)。
 
 | 核对项 | 当前实现与风险 | 对应验收 |
 |---|---|---|
@@ -85,4 +85,4 @@ curl -sS localhost:8083/gl/IFRS_BS_PNL
 | P1 · 核算 | [Accounting V3](../accounting-service/src/main/resources/db/accounting/V3__securities_custody.sql)限定 USD，金额与数量共用两位精度。[GL 种子](../gl-service/src/main/resources/db/gl/V2__seed.sql)只有资产、负债和损益，所有证券数量被跳过 | 分离现金、数量、成本及本位币估值。托管数量单独对账，自营证券另建计量和 GL 映射。补权益、期间发生额和损益结转 |
 | P1 · 运行 | 报表与下钻均同步读取全部头寸，逐叶扫描贡献。单笔校验不保证累计余额不会溢出。未验证并发、故障或关账恢复 | 增加同单并发、热点户、边界金额、跨 PKO 回滚及恢复测试，实测后决定快照、索引及增量汇总策略 |
 
-本次没有修改运行逻辑。现有测试证明了示例配置下若干路径的结果，尚无目标银行或 Avaloq 对照账可用于确认产品等价性。
+本次没有修改运行逻辑。现有测试证明了示例配置下若干路径的结果，尚无目标银行或参考平台的对照账可用于确认产品等价性。

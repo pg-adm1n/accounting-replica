@@ -1,6 +1,6 @@
 # 架构图
 
-本文展示当前代码。按笔计费、主分录与对手分录、净额头寸、总账容器及重记的目标结构见[七人研发路线图](avaloq-accounting-gl-roadmap.md)。
+本文展示当前代码。按笔计费、主分录与对手分录、净额头寸、总账容器及重记的目标结构见[七人研发路线图](accounting-gl-roadmap.md)。
 
 图用 Mermaid 写，GitHub 上直接渲染。对应代码：`accounting-service`（`BookEngine`、`AccountingController`）、`gl-service`（`BalanceEngine`、`GlController`），表结构见各服务的 Flyway 脚本。
 
@@ -35,7 +35,7 @@ flowchart LR
 
 accounting-service 是头寸的唯一写入方；gl-service 不存头寸，每次请求都通过 REST 现取。
 
-Book Engine 和 Balance Engine 是 Avaloq 官方用语。把 Position keeping 画成单独一块是**本项目自己的模块划分**：公开资料里没有名为 "Position Engine" 的 Avaloq 组件，代码里头寸维护也在 `BookEngine` 的同一事务内完成。
+Book Engine 和 Balance Engine 是参考平台的官方用语。把 Position keeping 画成单独一块是**本项目自己的模块划分**：公开资料里没有名为 "Position Engine" 的独立组件，代码里头寸维护也在 `BookEngine` 的同一事务内完成。
 
 ## 2. 一次记账：`POST /bookings`
 
