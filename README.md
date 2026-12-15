@@ -4,6 +4,11 @@
 最初的 Python + SQLite 单文件原型保留在 `prototype/`。
 领域知识（Gemini / ChatGPT 说法与公开资料核对、可信度标注）见 [docs/avaloq-accounting-gl-knowledge.md](docs/avaloq-accounting-gl-knowledge.md)。
 
+**当前定位为记账原型。** IFRS 与 Local GAAP 是演示配置，PKO 与准则的对应关系由项目自行设定。`balanced=true` 仅表示根科目汇总相等且未发现未映射头寸，不能单独证明交割完成或报表可发布。
+
+- [实现评审及 7 个实测反例](docs/avaloq-accounting-gl-review.md)
+- [七人研发路线图、上下游集成与验收条件](docs/avaloq-accounting-gl-roadmap.md) · [查看分工图](docs/avaloq-accounting-gl-roadmap.png)
+
 ## 服务
 
 | 服务 | 端口 | 职责 | 数据 |
@@ -27,8 +32,8 @@ flowchart LR
 
 - **借贷平衡在写入时强制**：分录 delta 一律借正贷负（DR = +，CR = −），每个 (订单, PKO, 事件状态) 批次在 Contractual 和 Actual 两个口径上都必须合计为 0，否则拒绝（422）。
 - **记账与头寸在同一事务**：多 PKO 扇出和 Storno 要么全部落账，要么全部回滚；所以记账（Book Engine）和头寸维护（Position keeping）不拆成两个服务。
-- **幂等**：`booking_batch (ref_id, pko_code, event_status)` 主键作为记账认领；重放同一请求不再记账，返回空结果，上游可以放心重试。
-- **按订单串行、冲正即关闭**：同一 `refId` 的记账用 advisory lock 串行；一旦 `REVERSED`，该 `refId` 的任何新记账都被拒绝。
+- **按批次去重**。通过 `booking_batch (ref_id, pko_code, event_status)` 主键认领。同键重试会跳过已认领的批次，当前无法识别金额等内容变化。
+- **按订单串行**。同一 `refId` 的记账用 advisory lock 串行。已有冲正批次的订单拒绝后续新记账。对未知单号冲正只返回空结果，不会阻止后来入账。
 - **拒绝空账和错账**：没有对应规则的金额项目、一行分录都不产生的请求、落到非客户头寸的客户角色、超出 `NUMERIC(19,2)` 的金额，一律 422。
 - **分录不可变**：`booking_tx` 的 UPDATE / DELETE / TRUNCATE 由数据库触发器拒绝；冲正只能追加镜像分录，`storno_of` 唯一约束保证每条分录最多被冲正一次。
 - **记账日与历史**：每条分录带 `booking_date`（请求可传 `bookingDate`，默认为业务时区 `BUSINESS_ZONE`（默认 Europe/Zurich）的当天；不能是未来，也不能早于同一 `refId` 已有的记账日）。任意日期的头寸和 GL 都由不可变分录流水回算，不需要日终快照。
