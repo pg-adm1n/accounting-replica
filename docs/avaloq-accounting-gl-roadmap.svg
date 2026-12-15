@@ -20,10 +20,10 @@
 <rect x="538" y="150" width="250" height="100" rx="9" fill="#e3ebf6"/>
 <text x="555" y="181" font-size="18" fill="#1a58ad" font-weight="650" text-anchor="start">M2–M3</text>
 <text x="771" y="181" font-size="18" fill="#334f71" font-weight="500" text-anchor="end">第 7–16 周</text>
-<text x="555" y="226" font-size="26" fill="#102b46" font-weight="650" text-anchor="start">规则与总账</text>
+<text x="555" y="226" font-size="26" fill="#102b46" font-weight="650" text-anchor="start">按笔计费与总账</text>
 <rect x="538" y="256" width="250" height="606" rx="7" fill="#ffffff"/>
 <rect x="538" y="1052" width="250" height="60" rx="7" fill="#102b46"/>
-<text x="663" y="1090" font-size="20" fill="white" font-weight="600" text-anchor="middle">凭证与回执可追溯</text>
+<text x="663" y="1090" font-size="20" fill="white" font-weight="600" text-anchor="middle">费用可追至科目</text>
 <rect x="796" y="150" width="250" height="100" rx="9" fill="#00685a"/>
 <text x="813" y="181" font-size="18" fill="#b3f6e2" font-weight="650" text-anchor="start">M4</text>
 <text x="1029" y="181" font-size="18" fill="white" font-weight="500" text-anchor="end">第 17–20 周</text>
@@ -50,11 +50,11 @@
 <text x="49" y="317" font-size="16" fill="#1a58ad" font-weight="550" text-anchor="start">后端</text>
 <text x="101" y="307" font-size="23" fill="#102b46" font-weight="650" text-anchor="start">记账与冲正</text>
 <text x="296" y="289" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">事件去重与状态机</text>
-<text x="296" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">全额交割、冲正校验</text>
-<text x="554" y="289" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">规则执行与寻户</text>
-<text x="554" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">手工凭证、调整分录</text>
+<text x="296" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">交割校验、主分录模板</text>
+<text x="554" y="289" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">主分录与对手分录</text>
+<text x="554" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">按费种寻户、重记预览</text>
 <text x="812" y="289" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">期间锁与结转</text>
-<text x="812" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">更正单、重跑去重</text>
+<text x="812" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">审批重记、冲正追溯</text>
 <text x="1070" y="289" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">多币种记账</text>
 <text x="1070" y="319" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">分批交割、产品事件</text>
 <text x="1328" y="289" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">迁移历史流水</text>
@@ -67,8 +67,8 @@
 <text x="296" y="375" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">核对流水与头寸</text>
 <text x="296" y="405" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">识别未结现金及证券</text>
 <rect x="538" y="339" width="250" height="1" rx="0" fill="#dbe4ec"/>
-<text x="554" y="375" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">容器与资产精度</text>
-<text x="554" y="405" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">头寸接口、截止批次</text>
+<text x="554" y="375" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">净额头寸与总账容器</text>
+<text x="554" y="405" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">客户合计、明细归零</text>
 <rect x="796" y="339" width="250" height="1" rx="0" fill="#dbe4ec"/>
 <text x="812" y="375" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">日终头寸快照</text>
 <text x="812" y="405" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">重建并核对期初</text>
@@ -86,8 +86,8 @@
 <text x="296" y="461" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">校验账簿与科目树</text>
 <text x="296" y="491" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">拦截缺失及重复映射</text>
 <rect x="538" y="425" width="250" height="1" rx="0" fill="#dbe4ec"/>
-<text x="554" y="461" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">科目归集与试算</text>
-<text x="554" y="491" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">资产负债表、损益表</text>
+<text x="554" y="461" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">容器映射与试算</text>
+<text x="554" y="491" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">多科目表、凭证回执</text>
 <rect x="796" y="425" width="250" height="1" rx="0" fill="#dbe4ec"/>
 <text x="812" y="461" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">冻结报表版本</text>
 <text x="812" y="491" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">核对结转前后余额</text>
@@ -105,14 +105,14 @@
 <text x="296" y="547" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">账簿目录与权限</text>
 <text x="296" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">法人隔离、审计记录</text>
 <rect x="538" y="511" width="250" height="1" rx="0" fill="#dbe4ec"/>
-<text x="554" y="547" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">账户与规则版本</text>
-<text x="554" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">预演、复核与生效</text>
+<text x="554" y="547" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">费种目录与按笔计费</text>
+<text x="554" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">账户、规则版本与复核</text>
 <rect x="796" y="511" width="250" height="1" rx="0" fill="#dbe4ec"/>
 <text x="812" y="547" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">锁定关账配置</text>
 <text x="812" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">重开审批与权限</text>
 <rect x="1054" y="511" width="250" height="1" rx="0" fill="#dbe4ec"/>
-<text x="1070" y="547" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">费用、税与利息</text>
-<text x="1070" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">产品政策、汇率来源</text>
+<text x="1070" y="547" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">周期费与递延收费</text>
+<text x="1070" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">阶梯费税、利息与汇率</text>
 <rect x="1312" y="511" width="250" height="1" rx="0" fill="#dbe4ec"/>
 <text x="1328" y="547" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">配置与权限迁移</text>
 <text x="1328" y="577" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">核对版本及审批</text>
@@ -124,7 +124,7 @@
 <text x="296" y="633" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">隔离测试库与 CI</text>
 <text x="296" y="663" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">复现 7 个异常场景</text>
 <rect x="538" y="597" width="250" height="1" rx="0" fill="#dbe4ec"/>
-<text x="554" y="633" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">逐笔核销与差异</text>
+<text x="554" y="633" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">净额、在途与差额核对</text>
 <text x="554" y="663" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">外部对账单接入</text>
 <rect x="796" y="597" width="250" height="1" rx="0" fill="#dbe4ec"/>
 <text x="812" y="633" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">日切与月年结</text>
@@ -143,11 +143,11 @@
 <text x="296" y="723" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">前端框架与流水查询</text>
 <text x="296" y="753" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">冲正表单、异常提示</text>
 <rect x="538" y="687" width="250" height="3" rx="0" fill="#b5c3d6"/>
-<text x="554" y="723" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">主数据与规则配置</text>
-<text x="554" y="753" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">差异预览、审批操作</text>
+<text x="554" y="723" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">费用试算与规则配置</text>
+<text x="554" y="753" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">目标户和重记预览</text>
 <rect x="796" y="687" width="250" height="3" rx="0" fill="#b5c3d6"/>
 <text x="812" y="723" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">关账操作台</text>
-<text x="812" y="753" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">任务重试、重开申请</text>
+<text x="812" y="753" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">重记审批、重开申请</text>
 <rect x="1054" y="687" width="250" height="3" rx="0" fill="#b5c3d6"/>
 <text x="1070" y="723" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">费税与产品配置</text>
 <text x="1070" y="753" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">产品事件、交割进度</text>
@@ -162,8 +162,8 @@
 <text x="296" y="809" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">科目树与头寸下钻</text>
 <text x="296" y="839" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">展示报表缺数原因</text>
 <rect x="538" y="773" width="250" height="1" rx="0" fill="#dbe4ec"/>
-<text x="554" y="809" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">试算表与财务报表</text>
-<text x="554" y="839" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">凭证明细、导出</text>
+<text x="554" y="809" font-size="21" fill="#102b46" font-weight="600" text-anchor="start">科目到容器下钻</text>
+<text x="554" y="839" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">客户合计与分项通知</text>
 <rect x="796" y="773" width="250" height="1" rx="0" fill="#dbe4ec"/>
 <text x="812" y="809" font-size="21" fill="#00685a" font-weight="600" text-anchor="start">对账差异工作台</text>
 <text x="812" y="839" font-size="18" fill="#415a70" font-weight="450" text-anchor="start">报表版本与追溯</text>
@@ -178,7 +178,7 @@
 <text x="49" y="934" font-size="18" fill="#854511" font-weight="500" text-anchor="start">来源系统 → 会计</text>
 <rect x="280" y="872" width="250" height="81" rx="7" fill="#fff3e3"/>
 <text x="296" y="905" font-size="21" fill="#75400f" font-weight="600" text-anchor="start">支付、成交与交割</text>
-<text x="296" y="934" font-size="18" fill="#714f2b" font-weight="450" text-anchor="start">D1 · 事件与样本核验</text>
+<text x="296" y="934" font-size="18" fill="#714f2b" font-weight="450" text-anchor="start">D1 · 核验事件和计费方</text>
 <rect x="538" y="872" width="250" height="81" rx="7" fill="#fff3e3"/>
 <text x="554" y="905" font-size="21" fill="#75400f" font-weight="600" text-anchor="start">客户、账户与证券</text>
 <text x="554" y="934" font-size="18" fill="#714f2b" font-weight="450" text-anchor="start">D4 · 主数据同步</text>
@@ -213,5 +213,5 @@
 <text x="42" y="1155" font-size="19" fill="#102b46" font-weight="650" text-anchor="start">联调安排</text>
 <text x="151" y="1155" font-size="19" fill="#1a58ad" font-weight="500" text-anchor="start">D6 对接 D1、D4、D5 的操作接口</text>
 <text x="583" y="1155" font-size="19" fill="#6944a7" font-weight="500" text-anchor="start">D7 对接 D2、D3、D5 的查询接口</text>
-<text x="1558" y="1155" font-size="18" fill="#475f75" font-weight="500" text-anchor="end">每个模块负责自己的自动化回归</text>
+<text x="1558" y="1155" font-size="18" fill="#475f75" font-weight="500" text-anchor="end">第 10 周验收计费，第 16 周验收总账</text>
 </svg>

@@ -1,5 +1,7 @@
 # 架构图
 
+本文展示当前代码。按笔计费、主分录与对手分录、净额头寸、总账容器及重记的目标结构见[七人研发路线图](avaloq-accounting-gl-roadmap.md)。
+
 图用 Mermaid 写，GitHub 上直接渲染。对应代码：`accounting-service`（`BookEngine`、`AccountingController`）、`gl-service`（`BalanceEngine`、`GlController`），表结构见各服务的 Flyway 脚本。
 
 ## 1. 服务与数据
