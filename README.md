@@ -11,9 +11,15 @@
 | `accounting-service` | 8082 | Book Engine + Position Engine：PKO 路由扇出、规则展开、寻户、不可变分录、头寸、跨 PKO Storno。**头寸的唯一写入方** | `accounting` |
 | `gl-service` | 8083 | Balance Engine：按 BALSTRU 只读拉取某个 PKO 的头寸，正负重分类、科目树汇总、试算平衡；支持按日期查历史和科目下钻 | `gl` |
 
+```mermaid
+flowchart LR
+    up["上游订单 / 事件"] -- "POST /bookings" --> acc["accounting-service<br/>Book Engine + Position Engine"]
+    gl["gl-service<br/>Balance Engine"] -- "GET /positions?pko=&asOf=" --> acc
+    acc --> accdb[("accounting 库")]
+    gl --> gldb[("gl 库")]
 ```
-上游（订单/事件） ──POST /bookings──▶ accounting-service ◀──GET /positions?pko=── gl-service
-```
+
+更多图（记账时序、多 PKO 扇出、GL 下钻、数据模型）见 [docs/architecture.md](docs/architecture.md)。
 
 ## 关键约束
 
