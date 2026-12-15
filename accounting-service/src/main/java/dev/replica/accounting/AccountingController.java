@@ -59,7 +59,7 @@ class AccountingController {
         }
         return jdbc.query("""
                 SELECT p.pos_id, p.account_id, p.pko_code, p.pos_type, p.currency,
-                       COALESCE(SUM(t.contractual_delta), 0), COALESCE(SUM(t.actual_delta), 0)
+                       COALESCE(SUM(t.contractual_delta), 0.00), COALESCE(SUM(t.actual_delta), 0.00)
                 FROM position p
                 LEFT JOIN booking_tx t ON t.pos_id = p.pos_id AND t.booking_date <= ?
                 WHERE p.pko_code = ?

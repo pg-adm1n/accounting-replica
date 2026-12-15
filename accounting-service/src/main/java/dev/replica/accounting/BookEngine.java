@@ -3,6 +3,7 @@ package dev.replica.accounting;
 import dev.replica.common.BookingRequest;
 import dev.replica.common.BookingResult;
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -31,11 +32,15 @@ public class BookEngine {
     private static final String CLIENT_POS_TYPE = "CLIENT_CASH";
     /** NUMERIC(19, 2) holds at most 17 integer digits. */
     private static final BigDecimal MAX_AMOUNT = new BigDecimal("1E17");
+    /** Earliest accepted booking date; also keeps dates inside what Postgres DATE and pgjdbc round-trip exactly. */
+    private static final LocalDate MIN_BOOKING_DATE = LocalDate.of(2000, 1, 1);
 
     private final JdbcTemplate jdbc;
+    private final Clock businessClock;
 
-    public BookEngine(JdbcTemplate jdbc) {
+    public BookEngine(JdbcTemplate jdbc, Clock businessClock) {
         this.jdbc = jdbc;
+        this.businessClock = businessClock;
     }
 
     private record Rule(String bookKind, String targetRole, String side, boolean affectsContractual, boolean affectsActual) {
@@ -47,9 +52,14 @@ public class BookEngine {
     @Transactional
     public BookingResult book(BookingRequest req) {
         validate(req);
-        LocalDate bookingDate = req.bookingDate() == null ? LocalDate.now() : req.bookingDate();
         // One booking per order at a time, so a posting and a Storno of the same order cannot interleave.
         jdbc.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", req.refId());
+        // Read the business date after the lock, so lock order and date order agree around midnight.
+        LocalDate today = LocalDate.now(businessClock);
+        LocalDate bookingDate = req.bookingDate() == null ? today : req.bookingDate();
+        if (bookingDate.isAfter(today) || bookingDate.isBefore(MIN_BOOKING_DATE)) {
+            throw rejected("bookingDate %s must be between %s and today (%s)".formatted(bookingDate, MIN_BOOKING_DATE, today));
+        }
         Map<String, List<Long>> posted = REVERSED.equals(req.eventStatus())
                 ? storno(req.refId(), bookingDate)
                 : post(req, bookingDate);
@@ -202,9 +212,6 @@ public class BookEngine {
         }
         if (req.amounts() == null) {
             throw rejected("amounts is required");
-        }
-        if (req.bookingDate() != null && req.bookingDate().isAfter(LocalDate.now())) {
-            throw rejected("bookingDate %s is in the future".formatted(req.bookingDate()));
         }
         req.amounts().forEach((kind, amount) -> {
             if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2

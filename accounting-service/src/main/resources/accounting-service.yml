@@ -12,3 +12,5 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+accounting:
+  business-zone: ${BUSINESS_ZONE:Europe/Zurich}

@@ -23,7 +23,7 @@
 - **按订单串行、冲正即关闭**：同一 `refId` 的记账用 advisory lock 串行；一旦 `REVERSED`，该 `refId` 的任何新记账都被拒绝。
 - **拒绝空账和错账**：没有对应规则的金额项目、一行分录都不产生的请求、落到非客户头寸的客户角色、超出 `NUMERIC(19,2)` 的金额，一律 422。
 - **分录不可变**：`booking_tx` 的 UPDATE / DELETE / TRUNCATE 由数据库触发器拒绝；冲正只能追加镜像分录，`storno_of` 唯一约束保证每条分录最多被冲正一次。
-- **记账日与历史**：每条分录带 `booking_date`（请求可传 `bookingDate`，默认当天；不能是未来，也不能早于同一 `refId` 已有的记账日）。任意日期的头寸和 GL 都由不可变分录流水回算，不需要日终快照。
+- **记账日与历史**：每条分录带 `booking_date`（请求可传 `bookingDate`，默认为业务时区 `BUSINESS_ZONE`（默认 Europe/Zurich）的当天；不能是未来，也不能早于同一 `refId` 已有的记账日）。任意日期的头寸和 GL 都由不可变分录流水回算，不需要日终快照。
 - **GL 只读**：gl-service 不存头寸，每次请求通过 accounting 的只读接口取数；科目编码在两套 BALSTRU 之间完全独立。
 
 ## 接口
@@ -63,7 +63,7 @@ curl -s localhost:8083/gl/IFRS_BS_PNL
 
 ## 尚未覆盖
 
-已知限制：accounting 的幂等只按 (订单, PKO, 事件状态) 判断，不比对请求内容——同一键换了金额的请求会被当作重放（上游需保证同一订单的金额不变）；accounting 不校验事件顺序（如 WIRE_OUT 未经 TEMP_BOOKED 直接 BOOKED），这由上游订单流程保证；e2e 的内嵌 Postgres 只带了 darwin-arm64 和 linux-amd64 二进制。
+已知限制：accounting 的幂等只按 (订单, PKO, 事件状态) 判断，不比对请求内容——同一键换了金额的请求会被当作重放（上游需保证同一订单的金额不变）；accounting 不校验事件顺序（如 WIRE_OUT 未经 TEMP_BOOKED 直接 BOOKED），这由上游订单流程保证；记账日可以倒签（不早于 2000-01-01），没有期间锁定（Closing 不在范围内），所以倒签会改变已查询过的历史余额；`GET /bookings?posId=` 没有分页；e2e 的内嵌 Postgres 只带了 darwin-arm64 和 linux-amd64 二进制。
 
 
 规则配置服务（规则目前由 Flyway 种子数据提供）、多币种与 FX 重估、证券批次核算、日终切日与倒签、Cost/Fee 引擎、前端工作台。

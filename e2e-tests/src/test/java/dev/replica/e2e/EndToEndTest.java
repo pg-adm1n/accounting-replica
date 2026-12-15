@@ -166,7 +166,8 @@ class EndToEndTest {
         assertRejected(bookDirect("V-1", "DEPOSIT", "TEMP_BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}"), "No PKO routing");
         assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_UNKNOWN", "{\"PRINCIPAL\": 1.00}"), "No position for account ACC_UNKNOWN");
         assertRejected(bookDirect("V-1", null, "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}"), "required");
-        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}", LocalDate.now().plusDays(1)), "in the future");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}", LocalDate.now().plusDays(1)), "must be between");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}", LocalDate.of(1999, 12, 31)), "must be between");
         assertThat(accountingRows("SELECT count(*) FROM booking_batch WHERE ref_id = 'V-1'")).isZero();
     }
 
@@ -225,7 +226,9 @@ class EndToEndTest {
                 "--spring.datasource.url=" + pg.getJdbcUrl("postgres", db),
                 "--spring.datasource.username=postgres",
                 "--spring.datasource.password=",
-                "--accounting.url=" + (accountingUrl == null ? "" : accountingUrl));
+                "--accounting.url=" + (accountingUrl == null ? "" : accountingUrl),
+                // the test computes its dates with LocalDate.now(), so the business calendar must use the same zone
+                "--accounting.business-zone=" + java.time.ZoneId.systemDefault());
     }
 
     private static String url(ConfigurableApplicationContext ctx) {
