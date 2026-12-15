@@ -2,6 +2,7 @@
 
 参照 Avaloq 记账内核思路的复刻，只覆盖 Accounting 与 GL 领域：Java 21 + Spring Boot 4.2，两个服务通过同步 REST 通信，各用一个 Postgres 库。订单、支付等上游业务不在范围内，由调用方通过 `POST /bookings` 提交事件状态。
 最初的 Python + SQLite 单文件原型保留在 `prototype/`。
+领域知识（Gemini / ChatGPT 说法与公开资料核对、可信度标注）见 [docs/avaloq-accounting-gl-knowledge.md](docs/avaloq-accounting-gl-knowledge.md)。
 
 ## 服务
 
