@@ -115,6 +115,30 @@ class EndToEndTest {
                 "A000", "10000.00", "A100", "10000.00", "A200", "0.00",
                 "L000", "10000.00", "L100", "10000.00", "P000", "0.00", "P100", "0.00"));
         assertThat(orderStatus(wire)).isEqualTo("REVERSED");
+
+        // A reversed order is closed in the ledger too, even if order-service lost the REVERSED response.
+        HttpResponse<String> afterStorno = bookDirect(wire, "WIRE_OUT", "BOOKED", "ACC_CLIENT_B", "{\"PRINCIPAL\": 2000.00, \"FEE\": 15.00}");
+        assertThat(afterStorno.statusCode()).isEqualTo(422);
+        assertThat(afterStorno.body()).contains("already reversed");
+    }
+
+    @Test
+    void accountingRejectsBookingsThatWouldPostNothingOrTheWrongThing() throws Exception {
+        // Each case must be rejected with nothing claimed: a later valid booking for the same ref still posts.
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{}"), "Nothing to book");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCPAL\": 1.00}"), "PRINCPAL");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00, \"FEE\": 1.00}"), "FEE");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_FEE_INC", "{\"PRINCIPAL\": 1.00}"), "not a client account");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 100000000000000000.00}"), "below 1E17");
+        assertThat(accountingRows("SELECT count(*) FROM booking_batch WHERE ref_id = 'V-1'")).isZero();
+
+        assertThat(post(url(orders) + "/orders", "{\"clientAccountId\": \"ACC_CLIENT_A\", \"amounts\": {\"PRINCIPAL\": 1}}").statusCode())
+                .isEqualTo(400);
+        assertThat(post(url(orders) + "/orders", "{\"bizType\": \"DEPOSIT\", \"clientAccountId\": \"ACC_CLIENT_A\", \"amounts\": {\"PRINCIPAL\": 100000000000000000}}").statusCode())
+                .isEqualTo(400);
+        String order = createOrder("DEPOSIT", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}");
+        assertThat(post(url(orders) + "/orders/" + order + "/status", "{}").statusCode()).isEqualTo(400);
+        assertThat(orderStatus(order)).isEqualTo("NEW");
     }
 
     @Test
@@ -140,6 +164,26 @@ class EndToEndTest {
                         .isInstanceOf(SQLException.class)
                         .hasMessageContaining("append-only");
             }
+        }
+    }
+
+    private static HttpResponse<String> bookDirect(String refId, String bizType, String eventStatus,
+                                                   String clientAccountId, String amounts) throws Exception {
+        return post(url(accounting) + "/bookings", """
+                {"refId": "%s", "bizType": "%s", "eventStatus": "%s", "clientAccountId": "%s", "amounts": %s}"""
+                .formatted(refId, bizType, eventStatus, clientAccountId, amounts));
+    }
+
+    private static void assertRejected(HttpResponse<String> res, String reason) {
+        assertThat(res.statusCode()).as(res.body()).isEqualTo(422);
+        assertThat(res.body()).contains(reason);
+    }
+
+    private static long accountingRows(String sql) throws SQLException {
+        try (Connection c = pg.getDatabase("postgres", "accounting").getConnection();
+             Statement s = c.createStatement(); var rs = s.executeQuery(sql)) {
+            rs.next();
+            return rs.getLong(1);
         }
     }
 

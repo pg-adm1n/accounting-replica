@@ -35,6 +35,7 @@ mvn verify
 
 ```bash
 docker compose up -d
+mvn -q install -DskipTests
 mvn -pl accounting-service spring-boot:run
 mvn -pl order-service spring-boot:run
 mvn -pl gl-service spring-boot:run
@@ -48,5 +49,8 @@ curl -s localhost:8083/gl/IFRS_BS_PNL
 ```
 
 ## 尚未覆盖
+
+已知限制：accounting 的幂等只按 (订单, PKO, 事件状态) 判断，不比对请求内容——同一键换了金额的请求会被当作重放（order-service 的订单金额不可变，所以只有直接调 accounting 才会遇到）；e2e 的内嵌 Postgres 只带了 darwin-arm64 和 linux-amd64 二进制。
+
 
 规则配置服务（规则目前由 Flyway 种子数据提供）、多币种与 FX 重估、证券批次核算、日终切日与倒签、Cost/Fee 引擎、前端工作台。

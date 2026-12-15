@@ -35,6 +35,9 @@ class OrderController {
                     "TEMP_BOOKED", Set.of("BOOKED", "REVERSED"),
                     "BOOKED", Set.of("REVERSED")));
 
+    /** NUMERIC(19, 2) in accounting holds at most 17 integer digits. */
+    private static final BigDecimal MAX_AMOUNT = new BigDecimal("1E17");
+
     private static final TypeReference<Map<String, BigDecimal>> AMOUNTS = new TypeReference<>() {
     };
 
@@ -60,15 +63,17 @@ class OrderController {
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     Order create(@RequestBody CreateOrder req) {
-        if (!WORKFLOW.containsKey(req.bizType())) {
+        if (req.bizType() == null || !WORKFLOW.containsKey(req.bizType())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "bizType must be one of " + WORKFLOW.keySet());
         }
         if (req.clientAccountId() == null || req.clientAccountId().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "clientAccountId is required");
         }
         if (req.amounts() == null || req.amounts().isEmpty()
-                || req.amounts().values().stream().anyMatch(a -> a == null || a.signum() <= 0 || a.scale() > 2)) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "amounts must be positive with at most 2 decimals");
+                || req.amounts().values().stream().anyMatch(a -> a == null || a.signum() <= 0
+                        || a.stripTrailingZeros().scale() > 2 || a.compareTo(MAX_AMOUNT) >= 0)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "amounts must be positive, below 1E17, with at most 2 decimals");
         }
         String orderId = "ORD-" + jdbc.queryForObject("SELECT nextval('order_no')", Long.class);
         jdbc.update("""
@@ -92,6 +97,9 @@ class OrderController {
     @PostMapping("/{orderId}/status")
     @Transactional
     Order changeStatus(@PathVariable String orderId, @RequestBody ChangeStatus req) {
+        if (req.status() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "status is required");
+        }
         Order order = find(orderId, true);
         if (!WORKFLOW.get(order.bizType()).getOrDefault(order.status(), Set.of()).contains(req.status())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,

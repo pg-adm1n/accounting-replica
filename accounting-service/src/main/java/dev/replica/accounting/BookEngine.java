@@ -27,6 +27,9 @@ public class BookEngine {
 
     static final String REVERSED = "REVERSED";
     private static final String CLIENT_ROLE = "CLIENT_ACC";
+    private static final String CLIENT_POS_TYPE = "CLIENT_CASH";
+    /** NUMERIC(19, 2) holds at most 17 integer digits. */
+    private static final BigDecimal MAX_AMOUNT = new BigDecimal("1E17");
 
     private final JdbcTemplate jdbc;
 
@@ -43,6 +46,8 @@ public class BookEngine {
     @Transactional
     public BookingResult book(BookingRequest req) {
         validate(req);
+        // One booking per order at a time, so a posting and a Storno of the same order cannot interleave.
+        jdbc.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", req.refId());
         Map<String, List<Long>> posted = REVERSED.equals(req.eventStatus()) ? storno(req.refId()) : post(req);
         return new BookingResult(req.refId(), req.eventStatus(), posted);
     }
@@ -53,6 +58,11 @@ public class BookEngine {
                 String.class, req.bizType(), req.eventStatus());
         if (pkos.isEmpty()) {
             throw rejected("No PKO routing for (%s, %s)".formatted(req.bizType(), req.eventStatus()));
+        }
+        // A reversed order is closed: anything booked now would never be reversed.
+        if (jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM booking_batch WHERE ref_id = ? AND event_status = ?)",
+                Boolean.class, req.refId(), REVERSED)) {
+            throw rejected("Order %s is already reversed".formatted(req.refId()));
         }
         Map<String, List<Long>> posted = new LinkedHashMap<>();
         for (String pko : pkos) {
@@ -69,6 +79,12 @@ public class BookEngine {
             if (rules.isEmpty()) {
                 throw rejected("No booking rules for (%s, %s, %s)".formatted(pko, req.bizType(), req.eventStatus()));
             }
+            List<String> unknownKinds = req.amounts().keySet().stream()
+                    .filter(kind -> rules.stream().noneMatch(r -> r.bookKind().equals(kind)))
+                    .sorted().toList();
+            if (!unknownKinds.isEmpty()) {
+                throw rejected("No %s rule for book kind(s) %s in %s".formatted(req.bizType(), unknownKinds, pko));
+            }
             List<Line> lines = new ArrayList<>();
             for (Rule rule : rules) {
                 BigDecimal amount = req.amounts().get(rule.bookKind());
@@ -82,6 +98,9 @@ public class BookEngine {
                         rule.affectsContractual() ? signed : BigDecimal.ZERO,
                         rule.affectsActual() ? signed : BigDecimal.ZERO,
                         null));
+            }
+            if (lines.isEmpty()) {
+                throw rejected("Nothing to book for (%s, %s) in %s".formatted(req.bizType(), req.eventStatus(), pko));
             }
             posted.put(pko, append(req.refId(), pko, req.eventStatus(), lines));
         }
@@ -150,12 +169,20 @@ public class BookEngine {
     }
 
     private String resolvePosition(String role, String clientAccountId, String pko) {
-        String accountId = CLIENT_ROLE.equals(role)
+        boolean clientRole = CLIENT_ROLE.equals(role);
+        String accountId = clientRole
                 ? clientAccountId
                 : jdbc.queryForList("SELECT account_id FROM system_account WHERE role = ?", String.class, role)
                         .stream().findFirst()
                         .orElseThrow(() -> rejected("No system account for role " + role));
-        return jdbc.queryForList("SELECT pos_id FROM position WHERE account_id = ? AND pko_code = ?", String.class, accountId, pko)
+        return jdbc.query("SELECT pos_id, pos_type FROM position WHERE account_id = ? AND pko_code = ?",
+                        (rs, i) -> {
+                            if (clientRole && !CLIENT_POS_TYPE.equals(rs.getString(2))) {
+                                throw rejected("Account %s is not a client account".formatted(accountId));
+                            }
+                            return rs.getString(1);
+                        },
+                        accountId, pko)
                 .stream().findFirst()
                 .orElseThrow(() -> rejected("No position for account %s in %s".formatted(accountId, pko)));
     }
@@ -168,8 +195,9 @@ public class BookEngine {
             throw rejected("amounts is required");
         }
         req.amounts().forEach((kind, amount) -> {
-            if (amount == null || amount.signum() <= 0 || amount.scale() > 2) {
-                throw rejected("Amount for %s must be positive with at most 2 decimals".formatted(kind));
+            if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2
+                    || amount.compareTo(MAX_AMOUNT) >= 0) {
+                throw rejected("Amount for %s must be positive, below 1E17, with at most 2 decimals".formatted(kind));
             }
         });
     }

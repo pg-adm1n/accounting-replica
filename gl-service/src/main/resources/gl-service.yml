@@ -12,5 +12,9 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  http:
+    clients:
+      connect-timeout: 2s
+      read-timeout: 10s
 accounting:
   url: ${ACCOUNTING_URL:http://localhost:8082}
