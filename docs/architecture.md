@@ -11,7 +11,7 @@ flowchart LR
 
     subgraph acc["accounting-service :8082"]
         be["Book Engine<br/>路由扇出 · 规则展开 · 寻户 · Storno"]
-        pe["Position Engine<br/>头寸余额 · 按日期回算"]
+        pe["Position keeping<br/>头寸余额 · 按日期回算"]
     end
 
     subgraph gl["gl-service :8083"]
@@ -32,6 +32,8 @@ flowchart LR
 ```
 
 accounting-service 是头寸的唯一写入方；gl-service 不存头寸，每次请求都通过 REST 现取。
+
+Book Engine 和 Balance Engine 是 Avaloq 官方用语。把 Position keeping 画成单独一块是**本项目自己的模块划分**：公开资料里没有名为 "Position Engine" 的 Avaloq 组件，代码里头寸维护也在 `BookEngine` 的同一事务内完成。
 
 ## 2. 一次记账：`POST /bookings`
 

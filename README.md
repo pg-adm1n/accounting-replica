@@ -8,12 +8,14 @@
 
 | 服务 | 端口 | 职责 | 数据 |
 |---|---|---|---|
-| `accounting-service` | 8082 | Book Engine + Position Engine：PKO 路由扇出、规则展开、寻户、不可变分录、头寸、跨 PKO Storno。**头寸的唯一写入方** | `accounting` |
+| `accounting-service` | 8082 | Book Engine + Position keeping：PKO 路由扇出、规则展开、寻户、不可变分录、头寸、跨 PKO Storno。**头寸的唯一写入方** | `accounting` |
 | `gl-service` | 8083 | Balance Engine：按 BALSTRU 只读拉取某个 PKO 的头寸，正负重分类、科目树汇总、试算平衡；支持按日期查历史和科目下钻 | `gl` |
+
+命名说明：Book Engine、Balance Engine 是 Avaloq 官方用语；Position keeping 在 Avaloq 指头寸管理这一职能（官方课程名为 "Position- and Bookkeeping (PKP)"），公开资料里没有名为 "Position Engine" 的独立组件。本项目把头寸维护划为 accounting-service 内的一个模块边界，这是**本项目自己的抽象**，不代表 Avaloq 的组件划分。依据见 [知识文档 3.2 节](docs/avaloq-accounting-gl-knowledge.md)。
 
 ```mermaid
 flowchart LR
-    up["上游订单 / 事件"] -- "POST /bookings" --> acc["accounting-service<br/>Book Engine + Position Engine"]
+    up["上游订单 / 事件"] -- "POST /bookings" --> acc["accounting-service<br/>Book Engine + Position keeping"]
     gl["gl-service<br/>Balance Engine"] -- "GET /positions?pko=&asOf=" --> acc
     acc --> accdb[("accounting 库")]
     gl --> gldb[("gl 库")]
@@ -24,7 +26,7 @@ flowchart LR
 ## 关键约束
 
 - **借贷平衡在写入时强制**：分录 delta 一律借正贷负（DR = +，CR = −），每个 (订单, PKO, 事件状态) 批次在 Contractual 和 Actual 两个口径上都必须合计为 0，否则拒绝（422）。
-- **记账与头寸在同一事务**：多 PKO 扇出和 Storno 要么全部落账，要么全部回滚；所以 Book Engine 和 Position Engine 不拆成两个服务。
+- **记账与头寸在同一事务**：多 PKO 扇出和 Storno 要么全部落账，要么全部回滚；所以记账（Book Engine）和头寸维护（Position keeping）不拆成两个服务。
 - **幂等**：`booking_batch (ref_id, pko_code, event_status)` 主键作为记账认领；重放同一请求不再记账，返回空结果，上游可以放心重试。
 - **按订单串行、冲正即关闭**：同一 `refId` 的记账用 advisory lock 串行；一旦 `REVERSED`，该 `refId` 的任何新记账都被拒绝。
 - **拒绝空账和错账**：没有对应规则的金额项目、一行分录都不产生的请求、落到非客户头寸的客户角色、超出 `NUMERIC(19,2)` 的金额，一律 422。
