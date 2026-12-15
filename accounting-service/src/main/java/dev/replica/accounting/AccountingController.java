@@ -12,6 +12,7 @@ import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -22,12 +23,13 @@ import org.springframework.web.server.ResponseStatusException;
 class AccountingController {
 
     /** One journal line, for drill-down from a GL account or an order. */
-    record BookingLine(long txId, String refId, String pkoCode, String eventStatus, String posId, String bookKind,
-                       LocalDate bookingDate, BigDecimal contractualDelta, BigDecimal actualDelta, Long stornoOf) {
+    record BookingLine(long txId, String refId, String pkoCode, String eventStatus, int generation, String posId,
+                       String bookKind, LocalDate bookingDate, BigDecimal contractualDelta, BigDecimal actualDelta,
+                       Long stornoOf) {
     }
 
     private static final String LINE_COLUMNS = """
-            SELECT tx_id, ref_id, pko_code, event_status, pos_id, book_kind, booking_date,
+            SELECT tx_id, ref_id, pko_code, event_status, generation, pos_id, book_kind, booking_date,
                    contractual_delta, actual_delta, storno_of
             FROM booking_tx""";
 
@@ -42,6 +44,13 @@ class AccountingController {
     @PostMapping("/bookings")
     BookingResult book(@RequestBody BookingRequest request) {
         return bookEngine.book(request);
+    }
+
+    /** Mirror the order's current bookings and post its events again with the rules in force now. */
+    @PostMapping("/bookings/{refId}/rebook")
+    BookingResult rebook(@PathVariable String refId,
+                         @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate bookingDate) {
+        return bookEngine.rebook(refId, bookingDate);
     }
 
     /** Live positions, or with {@code asOf} the balances rebuilt from journal lines booked up to that date. */
@@ -86,8 +95,8 @@ class AccountingController {
     }
 
     private static BookingLine line(ResultSet rs, int i) throws SQLException {
-        return new BookingLine(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
-                rs.getString(6), rs.getObject(7, LocalDate.class), rs.getBigDecimal(8), rs.getBigDecimal(9),
-                rs.getObject(10, Long.class));
+        return new BookingLine(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getInt(5),
+                rs.getString(6), rs.getString(7), rs.getObject(8, LocalDate.class), rs.getBigDecimal(9), rs.getBigDecimal(10),
+                rs.getObject(11, Long.class));
     }
 }
