@@ -123,7 +123,10 @@ class BalanceEngine {
         List<Contribution> contributions = new ArrayList<>();
         List<String> unmapped = new ArrayList<>();
         for (PositionView p : positions) {
-            if (!"CASH".equals(p.assetKind())) {
+            if (p.assetKind() == null) {
+                throw new IllegalStateException("accounting-service sent no assetKind for " + p.posId());
+            }
+            if ("SECURITY".equals(p.assetKind())) {
                 continue;
             }
             BigDecimal balance = "CONTRACTUAL".equals(stru.basis()) ? p.contractualBalance() : p.actualBalance();

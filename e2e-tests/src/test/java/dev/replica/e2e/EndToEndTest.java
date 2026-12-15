@@ -202,14 +202,40 @@ class EndToEndTest {
 
         // A securities leg needs a depot and a security, and never lands on a cash account.
         assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", null, ISIN, null), "depotId and assetId are required");
-        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "ACC_CLIENT_C", "USD", null), "holds USD as CLIENT_CASH");
+        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "DEP_CLIENT_C", "USD", null), "is not a security id");
+        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "ACC_CLIENT_C", ISIN, null), "is not a client depot");
+        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "DEP/CLIENT_C", ISIN, null), "is not a client depot");
+        // Both legs are required: cash without securities (or the reverse) would give value away.
+        assertRejected(post(url(accounting) + "/bookings", """
+                {"refId": "SEC-2", "bizType": "SEC_BUY", "eventStatus": "TEMP_BOOKED", "clientAccountId": "ACC_CLIENT_C",
+                 "amounts": {"PRINCIPAL": 10000.00}, "depotId": "DEP_CLIENT_C", "assetId": "%s"}""".formatted(ISIN)),
+                "requires book kind(s) [QUANTITY]");
+        // Settlement must hit the depot and security of its trade date (checked on an order not yet settled).
+        assertBooked(bookSecurities("SEC-4", "TEMP_BOOKED", "DEP_CLIENT_C", ISIN, deposit));
+        assertRejected(bookSecurities("SEC-4", "BOOKED", "DEP_CLIENT_C", "XS0000000002", deposit), "booked CUSTODY_SECURITIES");
+        assertBooked(post(url(accounting) + "/bookings", """
+                {"refId": "SEC-4", "bizType": "SEC_BUY", "eventStatus": "REVERSED", "clientAccountId": "ACC_CLIENT_C",
+                 "amounts": {}, "bookingDate": "%s"}""".formatted(deposit)));
+
+        // Storno of a full buy, both PKOs, on one day before the case above: 13 lines, each mirrored once.
+        LocalDate stornoDay = deposit;
+        assertBooked(bookSecurities("SEC-3", "TEMP_BOOKED", "DEP_CLIENT_C", ISIN, stornoDay));
+        assertBooked(bookSecurities("SEC-3", "BOOKED", "DEP_CLIENT_C", ISIN, stornoDay));
+        assertBooked(post(url(accounting) + "/bookings", """
+                {"refId": "SEC-3", "bizType": "SEC_BUY", "eventStatus": "REVERSED", "clientAccountId": "ACC_CLIENT_C",
+                 "amounts": {}, "bookingDate": "%s"}""".formatted(stornoDay)));
+        assertThat(getJson(url(accounting) + "/bookings?refId=SEC-3")).hasSize(26);
+        assertThat(positions("IFRS_PKO", stornoDay)).containsEntry("IFRS_PKO" + clientDepot, "0.00/0.00")
+                .containsEntry("POS_IFRS_CLI_C", "-10000.00/-10000.00");
+        assertThat(positions("LOCAL_GAAP_PKO", stornoDay)).containsEntry("LOCAL_GAAP_PKO" + custodian, "0.00/0.00");
     }
 
     @Test
     void accountingRejectsBookingsThatWouldPostNothingOrTheWrongThing() throws Exception {
         // Each case must be rejected with nothing claimed: a later valid booking for the same ref still posts.
-        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{}"), "Nothing to book");
-        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCPAL\": 1.00}"), "PRINCPAL");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{}"), "requires book kind(s) [PRINCIPAL]");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCPAL\": 1.00}"), "requires book kind(s) [PRINCIPAL]");
+        assertRejected(bookDirect("V-1", "WIRE_OUT", "TEMP_BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00, \"PRINCPAL\": 1.00}"), "PRINCPAL");
         assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00, \"FEE\": 1.00}"), "FEE");
         assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_FEE_INC", "{\"PRINCIPAL\": 1.00}"), "not a client account");
         assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 100000000000000000.00}"), "below 1E17");

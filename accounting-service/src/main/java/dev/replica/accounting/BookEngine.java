@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -33,6 +34,8 @@ public class BookEngine {
     /** Single-currency replica: every cash leg is in USD. */
     static final String CASH_ASSET = "USD";
     private static final String CLIENT_DEPOT_ROLE = "CLIENT_DEPOT";
+    /** Depot and security ids: upper case, no separators that could collide inside a generated pos_id. */
+    private static final Pattern ID_PATTERN = Pattern.compile("[A-Z0-9][A-Z0-9_.-]*");
     /** Roles whose positions hold securities, and the position type each opens. */
     private static final Map<String, String> SECURITY_ROLES = Map.of(
             CLIENT_DEPOT_ROLE, "CLIENT_SECURITIES",
@@ -88,6 +91,12 @@ public class BookEngine {
         if (jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM booking_batch WHERE ref_id = ? AND event_status = ?)",
                 Boolean.class, req.refId(), REVERSED)) {
             throw rejected("Order %s is already reversed".formatted(req.refId()));
+        }
+        List<String> missing = jdbc.queryForList(
+                        "SELECT book_kind FROM required_book_kind WHERE biz_type = ? ORDER BY book_kind", String.class, req.bizType())
+                .stream().filter(kind -> !req.amounts().containsKey(kind)).toList();
+        if (!missing.isEmpty()) {
+            throw rejected("%s requires book kind(s) %s".formatted(req.bizType(), missing));
         }
         Map<String, List<Long>> posted = new LinkedHashMap<>();
         for (String pko : pkos) {
@@ -219,6 +228,7 @@ public class BookEngine {
                             if (clientRole && !CLIENT_POS_TYPE.equals(rs.getString(2))) {
                                 throw rejected("Account %s is not a client account".formatted(accountId));
                             }
+                            assertSameAsEarlier(req.refId(), rs.getString(2), accountId, CASH_ASSET);
                             return rs.getString(1);
                         },
                         accountId, CASH_ASSET, pko)
@@ -236,7 +246,17 @@ public class BookEngine {
         if (isBlank(req.assetId()) || (clientDepot && isBlank(req.depotId()))) {
             throw rejected("depotId and assetId are required to book securities");
         }
+        if (!ID_PATTERN.matcher(req.assetId()).matches() || CASH_ASSET.equals(req.assetId())) {
+            throw rejected("assetId %s is not a security id".formatted(req.assetId()));
+        }
         String depotId = clientDepot ? req.depotId() : systemAccount(role);
+        if (clientDepot && (!ID_PATTERN.matcher(depotId).matches() || jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM system_account WHERE account_id = ?)
+                    OR EXISTS (SELECT 1 FROM position WHERE account_id = ? AND asset_kind = 'CASH')""",
+                Boolean.class, depotId, depotId))) {
+            throw rejected("%s is not a client depot".formatted(depotId));
+        }
+        assertSameAsEarlier(req.refId(), posType, depotId, req.assetId());
         jdbc.update("""
                 INSERT INTO position (pos_id, account_id, pko_code, pos_type, asset, asset_kind)
                 VALUES (?, ?, ?, ?, ?, 'SECURITY')
@@ -252,6 +272,24 @@ public class BookEngine {
                         depotId, req.assetId(), pko)
                 .stream().findFirst()
                 .orElseThrow(() -> rejected("Cannot open %s position for %s in %s".formatted(req.assetId(), depotId, pko)));
+    }
+
+    /**
+     * Every booking of one order hits the same account and asset per position type as its earlier bookings,
+     * so a settlement cannot land on another client, depot or security than its trade date.
+     */
+    private void assertSameAsEarlier(String refId, String posType, String accountId, String asset) {
+        jdbc.query("""
+                SELECT DISTINCT p.account_id, p.asset
+                FROM booking_tx t JOIN position p ON p.pos_id = t.pos_id
+                WHERE t.ref_id = ? AND p.pos_type = ?""",
+                rs -> {
+                    if (!accountId.equals(rs.getString(1)) || !asset.equals(rs.getString(2))) {
+                        throw rejected("Order %s booked %s on %s/%s before, not on %s/%s".formatted(
+                                refId, posType, rs.getString(1), rs.getString(2), accountId, asset));
+                    }
+                },
+                refId, posType);
     }
 
     private String systemAccount(String role) {

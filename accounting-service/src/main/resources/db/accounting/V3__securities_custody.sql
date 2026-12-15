@@ -6,6 +6,19 @@ ALTER TABLE position ALTER COLUMN asset SET DEFAULT 'USD';
 ALTER TABLE position ADD COLUMN asset_kind TEXT NOT NULL DEFAULT 'CASH' CHECK (asset_kind IN ('CASH', 'SECURITY'));
 ALTER TABLE position DROP CONSTRAINT position_account_id_pko_code_key;
 ALTER TABLE position ADD CONSTRAINT position_account_asset_pko_key UNIQUE (account_id, asset, pko_code);
+ALTER TABLE position ADD CONSTRAINT position_cash_is_usd CHECK ((asset_kind = 'CASH') = (asset = 'USD'));
+
+-- Amount components a business type cannot be booked without (FEE stays optional).
+CREATE TABLE required_book_kind (
+    biz_type  TEXT NOT NULL,
+    book_kind TEXT NOT NULL,
+    PRIMARY KEY (biz_type, book_kind)
+);
+INSERT INTO required_book_kind (biz_type, book_kind) VALUES
+    ('DEPOSIT',  'PRINCIPAL'),
+    ('WIRE_OUT', 'PRINCIPAL'),
+    ('SEC_BUY',  'PRINCIPAL'),
+    ('SEC_BUY',  'QUANTITY');
 
 -- Client C buys securities. Securities positions open on first booking; only cash accounts are seeded.
 INSERT INTO position (pos_id, account_id, pko_code, pos_type) VALUES

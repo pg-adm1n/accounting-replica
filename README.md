@@ -36,7 +36,7 @@
 | `WIRE_OUT` | 仅 IFRS（经过渡户） | IFRS 冲过渡户 + Local GAAP 一步记账 |
 | `SEC_BUY` | 仅 IFRS：现金挂过渡户，证券按数量记合同口径 | IFRS 冲过渡户、现金与证券落实际口径；Local GAAP 一步记账 |
 
-**客户买入证券（`SEC_BUY`）**：金额项 `PRINCIPAL`（现金）、可选 `FEE`、`QUANTITY`（证券数量），另需 `depotId`（客户托管账户）和 `assetId`（证券代码，如 ISIN）。证券头寸在第一次记账时按（托管账户, 证券, PKO）自动开立，客户托管头寸为贷方（银行代客户持有），银行在托管行的头寸为借方。客户证券是托管资产，**不进银行资产负债表**，所以 GL 只归集现金头寸；证券在 `GET /positions` 中按数量查看。借贷平衡按资产分别校验：美元合计为 0，每只证券的数量合计为 0。
+**客户买入证券（`SEC_BUY`）**：金额项 `PRINCIPAL`（现金）、可选 `FEE`、`QUANTITY`（证券数量），另需 `depotId`（客户托管账户）和 `assetId`（证券代码，如 ISIN）。证券头寸在第一次记账时按（托管账户, 证券, PKO）自动开立，客户托管头寸为贷方（银行代客户持有），银行在托管行的头寸为借方。客户证券是托管资产，**不进银行资产负债表**，所以 GL 只归集现金头寸；证券在 `GET /positions` 中按数量查看。借贷平衡按资产分别校验：美元合计为 0，每只证券的数量合计为 0。`PRINCIPAL` 和 `QUANTITY` 必填（`required_book_kind`）；同一订单的交割必须落在交易日用过的同一客户账户、托管账户和证券上。
 
 ## 接口
 
@@ -75,7 +75,7 @@ curl -s localhost:8083/gl/IFRS_BS_PNL
 
 ## 尚未覆盖
 
-已知限制：accounting 的幂等只按 (订单, PKO, 事件状态) 判断，不比对请求内容——同一键换了金额的请求会被当作重放（上游需保证同一订单的金额不变）；accounting 不校验事件顺序（如 WIRE_OUT 未经 TEMP_BOOKED 直接 BOOKED），这由上游订单流程保证；记账日可以倒签（不早于 2000-01-01），没有期间锁定（Closing 不在范围内），所以倒签会改变已查询过的历史余额；`GET /bookings?posId=` 没有分页；e2e 的内嵌 Postgres 只带了 darwin-arm64 和 linux-amd64 二进制。
+已知限制：accounting 的幂等只按 (订单, PKO, 事件状态) 判断，不比对请求内容——同一键换了金额的请求会被当作重放（上游需保证同一订单的金额不变）；accounting 不校验事件顺序（如 WIRE_OUT 未经 TEMP_BOOKED 直接 BOOKED），这由上游订单流程保证；记账日可以倒签（不早于 2000-01-01），没有期间锁定（Closing 不在范围内），所以倒签会改变已查询过的历史余额；`GET /bookings?posId=` 没有分页；没有托管账户和证券主数据，托管账户是否属于该客户、ISIN 是否存在都不校验；证券数量只支持 2 位小数；e2e 的内嵌 Postgres 只带了 darwin-arm64 和 linux-amd64 二进制。
 
 
 规则配置服务（规则目前由 Flyway 种子数据提供）、多币种与 FX 重估、证券批次核算、日终切日与倒签、Cost/Fee 引擎、前端工作台。
