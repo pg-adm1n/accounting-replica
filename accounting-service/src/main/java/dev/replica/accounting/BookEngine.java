@@ -30,6 +30,13 @@ public class BookEngine {
     static final String REVERSED = "REVERSED";
     private static final String CLIENT_ROLE = "CLIENT_ACC";
     private static final String CLIENT_POS_TYPE = "CLIENT_CASH";
+    /** Single-currency replica: every cash leg is in USD. */
+    static final String CASH_ASSET = "USD";
+    private static final String CLIENT_DEPOT_ROLE = "CLIENT_DEPOT";
+    /** Roles whose positions hold securities, and the position type each opens. */
+    private static final Map<String, String> SECURITY_ROLES = Map.of(
+            CLIENT_DEPOT_ROLE, "CLIENT_SECURITIES",
+            "CUSTODIAN_DEPOT", "CUSTODY_SECURITIES");
     /** NUMERIC(19, 2) holds at most 17 integer digits. */
     private static final BigDecimal MAX_AMOUNT = new BigDecimal("1E17");
     /** Earliest accepted booking date; also keeps dates inside what Postgres DATE and pgjdbc round-trip exactly. */
@@ -46,7 +53,11 @@ public class BookEngine {
     private record Rule(String bookKind, String targetRole, String side, boolean affectsContractual, boolean affectsActual) {
     }
 
-    private record Line(String posId, String bookKind, BigDecimal contractualDelta, BigDecimal actualDelta, Long stornoOf) {
+    private record Line(String posId, String asset, String bookKind, BigDecimal contractualDelta, BigDecimal actualDelta,
+                        Long stornoOf) {
+    }
+
+    private record Target(String posId, String asset) {
     }
 
     @Transactional
@@ -106,8 +117,10 @@ public class BookEngine {
                     continue;
                 }
                 BigDecimal signed = "DR".equals(rule.side()) ? amount : amount.negate();
+                Target target = resolvePosition(rule.targetRole(), req, pko);
                 lines.add(new Line(
-                        resolvePosition(rule.targetRole(), req.clientAccountId(), pko),
+                        target.posId(),
+                        target.asset(),
                         rule.bookKind(),
                         rule.affectsContractual() ? signed : BigDecimal.ZERO,
                         rule.affectsActual() ? signed : BigDecimal.ZERO,
@@ -125,15 +138,15 @@ public class BookEngine {
     private Map<String, List<Long>> storno(String refId, LocalDate bookingDate) {
         Map<String, List<Line>> mirrorsByPko = new LinkedHashMap<>();
         jdbc.query("""
-                SELECT t.tx_id, t.pko_code, t.pos_id, t.book_kind, t.contractual_delta, t.actual_delta
-                FROM booking_tx t
+                SELECT t.tx_id, t.pko_code, t.pos_id, p.asset, t.book_kind, t.contractual_delta, t.actual_delta
+                FROM booking_tx t JOIN position p ON p.pos_id = t.pos_id
                 WHERE t.ref_id = ? AND t.storno_of IS NULL
                   AND NOT EXISTS (SELECT 1 FROM booking_tx s WHERE s.storno_of = t.tx_id)
                 ORDER BY t.pko_code, t.tx_id""",
                 rs -> {
                     mirrorsByPko.computeIfAbsent(rs.getString(2), k -> new ArrayList<>()).add(new Line(
-                            rs.getString(3), rs.getString(4),
-                            rs.getBigDecimal(5).negate(), rs.getBigDecimal(6).negate(), rs.getLong(1)));
+                            rs.getString(3), rs.getString(4), rs.getString(5),
+                            rs.getBigDecimal(6).negate(), rs.getBigDecimal(7).negate(), rs.getLong(1)));
                 },
                 refId);
         Map<String, List<Long>> posted = new LinkedHashMap<>();
@@ -158,12 +171,19 @@ public class BookEngine {
         if (latest != null && bookingDate.isBefore(latest)) {
             throw rejected("bookingDate %s is before %s, the latest booking of %s".formatted(bookingDate, latest, refId));
         }
-        BigDecimal contractualNet = lines.stream().map(Line::contractualDelta).reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal actualNet = lines.stream().map(Line::actualDelta).reduce(BigDecimal.ZERO, BigDecimal::add);
-        if (contractualNet.signum() != 0 || actualNet.signum() != 0) {
-            throw rejected("Unbalanced booking for (%s, %s, %s): contractual net %s, actual net %s"
-                    .formatted(refId, pko, eventStatus, contractualNet, actualNet));
+        // Debits equal credits per asset: USD lines net to zero, and each security's quantities net to zero.
+        Map<String, BigDecimal[]> netByAsset = new TreeMap<>();
+        for (Line line : lines) {
+            BigDecimal[] net = netByAsset.computeIfAbsent(line.asset(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
+            net[0] = net[0].add(line.contractualDelta());
+            net[1] = net[1].add(line.actualDelta());
         }
+        netByAsset.forEach((asset, net) -> {
+            if (net[0].signum() != 0 || net[1].signum() != 0) {
+                throw rejected("Unbalanced booking for (%s, %s, %s) in %s: contractual net %s, actual net %s"
+                        .formatted(refId, pko, eventStatus, asset, net[0], net[1]));
+            }
+        });
         List<Long> txIds = new ArrayList<>();
         // TreeMap: positions are always locked in pos_id order, so concurrent bookings cannot deadlock.
         Map<String, BigDecimal[]> netByPosition = new TreeMap<>();
@@ -187,23 +207,57 @@ public class BookEngine {
         return txIds;
     }
 
-    private String resolvePosition(String role, String clientAccountId, String pko) {
+    private Target resolvePosition(String role, BookingRequest req, String pko) {
+        String securityPosType = SECURITY_ROLES.get(role);
+        if (securityPosType != null) {
+            return securityPosition(role, securityPosType, req, pko);
+        }
         boolean clientRole = CLIENT_ROLE.equals(role);
-        String accountId = clientRole
-                ? clientAccountId
-                : jdbc.queryForList("SELECT account_id FROM system_account WHERE role = ?", String.class, role)
-                        .stream().findFirst()
-                        .orElseThrow(() -> rejected("No system account for role " + role));
-        return jdbc.query("SELECT pos_id, pos_type FROM position WHERE account_id = ? AND pko_code = ?",
+        String accountId = clientRole ? req.clientAccountId() : systemAccount(role);
+        String posId = jdbc.query("SELECT pos_id, pos_type FROM position WHERE account_id = ? AND asset = ? AND pko_code = ?",
                         (rs, i) -> {
                             if (clientRole && !CLIENT_POS_TYPE.equals(rs.getString(2))) {
                                 throw rejected("Account %s is not a client account".formatted(accountId));
                             }
                             return rs.getString(1);
                         },
-                        accountId, pko)
+                        accountId, CASH_ASSET, pko)
                 .stream().findFirst()
                 .orElseThrow(() -> rejected("No position for account %s in %s".formatted(accountId, pko)));
+        return new Target(posId, CASH_ASSET);
+    }
+
+    /**
+     * Securities positions open on their first booking, one per (depot, security, PKO). They are custody
+     * holdings in quantities; an existing position of another type (e.g. a cash account) is never reused.
+     */
+    private Target securityPosition(String role, String posType, BookingRequest req, String pko) {
+        boolean clientDepot = CLIENT_DEPOT_ROLE.equals(role);
+        if (isBlank(req.assetId()) || (clientDepot && isBlank(req.depotId()))) {
+            throw rejected("depotId and assetId are required to book securities");
+        }
+        String depotId = clientDepot ? req.depotId() : systemAccount(role);
+        jdbc.update("""
+                INSERT INTO position (pos_id, account_id, pko_code, pos_type, asset, asset_kind)
+                VALUES (?, ?, ?, ?, ?, 'SECURITY')
+                ON CONFLICT DO NOTHING""",
+                pko + "/" + depotId + "/" + req.assetId(), depotId, pko, posType, req.assetId());
+        return jdbc.query("SELECT pos_id, pos_type FROM position WHERE account_id = ? AND asset = ? AND pko_code = ?",
+                        (rs, i) -> {
+                            if (!posType.equals(rs.getString(2))) {
+                                throw rejected("Account %s holds %s as %s, not %s".formatted(depotId, req.assetId(), rs.getString(2), posType));
+                            }
+                            return new Target(rs.getString(1), req.assetId());
+                        },
+                        depotId, req.assetId(), pko)
+                .stream().findFirst()
+                .orElseThrow(() -> rejected("Cannot open %s position for %s in %s".formatted(req.assetId(), depotId, pko)));
+    }
+
+    private String systemAccount(String role) {
+        return jdbc.queryForList("SELECT account_id FROM system_account WHERE role = ?", String.class, role)
+                .stream().findFirst()
+                .orElseThrow(() -> rejected("No system account for role " + role));
     }
 
     private static void validate(BookingRequest req) {

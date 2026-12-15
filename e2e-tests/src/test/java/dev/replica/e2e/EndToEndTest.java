@@ -35,6 +35,7 @@ class EndToEndTest {
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private static final String WIRE = "ORD-2";
+    private static final String ISIN = "US0378331005";
     private static final LocalDate DEPOSIT_DAY = LocalDate.now().minusDays(3);
     private static final LocalDate TRADE_DAY = LocalDate.now().minusDays(2);
     private static final LocalDate SETTLEMENT_DAY = LocalDate.now().minusDays(1);
@@ -54,6 +55,8 @@ class EndToEndTest {
     private static final Map<String, String> LGAAP_AFTER_DEPOSIT = Map.of(
             "A000", "10000.00", "A100", "10000.00", "A200", "0.00", "L000", "10000.00", "L100", "10000.00",
             "P000", "0.00", "P100", "0.00");
+    private static final Map<String, String> LGAAP_EMPTY = Map.of(
+            "A000", "0.00", "A100", "0.00", "A200", "0.00", "L000", "0.00", "L100", "0.00", "P000", "0.00", "P100", "0.00");
     private static final Map<String, String> LGAAP_SETTLED = Map.of(
             "A000", "10015.00", "A100", "8000.00", "A200", "2015.00", "L000", "10000.00", "L100", "10000.00",
             "P000", "15.00", "P100", "15.00");
@@ -155,6 +158,53 @@ class EndToEndTest {
         assertThat(mirrors).isEqualTo(13);
     }
 
+    /**
+     * Client C buys 100 units of a security for 10,000 USD: trade date (TEMP_BOOKED) then settlement (BOOKED).
+     * Dated before the other scenario, so each as-of view below sees only this case.
+     */
+    @Test
+    void securitiesBuyTradeDateThenSettlement() throws Exception {
+        LocalDate deposit = LocalDate.now().minusDays(6);
+        LocalDate tradeDate = LocalDate.now().minusDays(5);
+        LocalDate settlementDate = LocalDate.now().minusDays(4);
+        assertBooked(bookDirect("SEC-DEP", "DEPOSIT", "BOOKED", "ACC_CLIENT_C", "{\"PRINCIPAL\": 10000.00}", deposit));
+        assertBooked(bookSecurities("SEC-1", "TEMP_BOOKED", "DEP_CLIENT_C", ISIN, tradeDate));
+
+        // Trade date: IFRS (contractual) owes 10,000 to the market via suspense; Local GAAP waits for settlement.
+        assertGl("IFRS_BS_PNL", tradeDate, Map.of(
+                "1000", "10000.00", "1010", "10000.00", "1020", "0.00", "2000", "10000.00", "2010", "0.00",
+                "2020", "10000.00", "4000", "0.00", "4010", "0.00"));
+        assertGl("LGAAP_BS_PNL", tradeDate, LGAAP_AFTER_DEPOSIT);
+
+        assertBooked(bookSecurities("SEC-1", "BOOKED", "DEP_CLIENT_C", ISIN, settlementDate));
+
+        // Settlement: the cash has left the nostro; the securities are custody holdings, off the bank's balance sheet.
+        assertGl("IFRS_BS_PNL", settlementDate, IFRS_EMPTY);
+        assertGl("LGAAP_BS_PNL", settlementDate, LGAAP_EMPTY);
+
+        // Positions (debit-positive): the client is owed 100 units in custody, the bank holds them at the custodian.
+        String clientDepot = "/DEP_CLIENT_C/" + ISIN;
+        String custodian = "/DEP_CUSTODIAN/" + ISIN;
+        Map<String, String> ifrsTrade = positions("IFRS_PKO", tradeDate);
+        assertThat(ifrsTrade).containsEntry("IFRS_PKO" + clientDepot, "-100.00/0.00")
+                .containsEntry("IFRS_PKO" + custodian, "100.00/0.00")
+                .containsEntry("POS_IFRS_CLI_C", "0.00/-10000.00")
+                .containsEntry("POS_IFRS_SUSP", "-10000.00/0.00");
+        Map<String, String> ifrsSettled = positions("IFRS_PKO", settlementDate);
+        assertThat(ifrsSettled).containsEntry("IFRS_PKO" + clientDepot, "-100.00/-100.00")
+                .containsEntry("IFRS_PKO" + custodian, "100.00/100.00")
+                .containsEntry("POS_IFRS_CLI_C", "0.00/0.00")
+                .containsEntry("POS_IFRS_SUSP", "0.00/0.00");
+        assertThat(positions("LOCAL_GAAP_PKO", tradeDate)).containsEntry("LOCAL_GAAP_PKO" + clientDepot, "0.00/0.00");
+        assertThat(positions("LOCAL_GAAP_PKO", settlementDate)).containsEntry("LOCAL_GAAP_PKO" + clientDepot, "-100.00/-100.00")
+                .containsEntry("LOCAL_GAAP_PKO" + custodian, "100.00/100.00")
+                .containsEntry("POS_LGAAP_CLI_C", "0.00/0.00");
+
+        // A securities leg needs a depot and a security, and never lands on a cash account.
+        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", null, ISIN, null), "depotId and assetId are required");
+        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "ACC_CLIENT_C", "USD", null), "holds USD as CLIENT_CASH");
+    }
+
     @Test
     void accountingRejectsBookingsThatWouldPostNothingOrTheWrongThing() throws Exception {
         // Each case must be rejected with nothing claimed: a later valid booking for the same ref still posts.
@@ -194,6 +244,25 @@ class EndToEndTest {
                 {"refId": "%s", "bizType": %s, "eventStatus": "%s", "clientAccountId": "%s", "amounts": %s, "bookingDate": %s}"""
                 .formatted(refId, bizType == null ? "null" : '"' + bizType + '"', eventStatus, clientAccountId, amounts,
                         bookingDate == null ? "null" : '"' + bookingDate.toString() + '"'));
+    }
+
+    private static HttpResponse<String> bookSecurities(String refId, String eventStatus, String depotId, String assetId,
+                                                       LocalDate bookingDate) throws Exception {
+        return post(url(accounting) + "/bookings", """
+                {"refId": "%s", "bizType": "SEC_BUY", "eventStatus": "%s", "clientAccountId": "ACC_CLIENT_C",
+                 "amounts": {"PRINCIPAL": 10000.00, "QUANTITY": 100}, "bookingDate": %s, "depotId": %s, "assetId": "%s"}"""
+                .formatted(refId, eventStatus, bookingDate == null ? "null" : '"' + bookingDate.toString() + '"',
+                        depotId == null ? "null" : '"' + depotId + '"', assetId));
+    }
+
+    /** posId -> "contractual/actual" as of the end of {@code asOf}. */
+    private static Map<String, String> positions(String pko, LocalDate asOf) throws Exception {
+        Map<String, String> byPos = new TreeMap<>();
+        for (JsonNode p : getJson(url(accounting) + "/positions?pko=" + pko + "&asOf=" + asOf)) {
+            byPos.put(p.get("posId").asString(), p.get("contractualBalance").decimalValue().setScale(2).toPlainString()
+                    + "/" + p.get("actualBalance").decimalValue().setScale(2).toPlainString());
+        }
+        return byPos;
     }
 
     private static JsonNode getJson(String uri) throws Exception {

@@ -19,7 +19,8 @@ import org.springframework.web.util.UriBuilder;
 
 /**
  * Read-only GL: pulls one PKO's positions from accounting-service (live, or rebuilt as of a date)
- * and maps them onto a BALSTRU chart. Positions are debit-positive; liability and P&L accounts are
+ * and maps them onto a BALSTRU chart. Only cash positions are on balance: securities held for clients are
+ * custody assets of the client, kept in quantities, and stay out of the bank's GL. Positions are debit-positive; liability and P&L accounts are
  * presented credit-positive. Never writes back to accounting.
  */
 @Service
@@ -122,6 +123,9 @@ class BalanceEngine {
         List<Contribution> contributions = new ArrayList<>();
         List<String> unmapped = new ArrayList<>();
         for (PositionView p : positions) {
+            if (!"CASH".equals(p.assetKind())) {
+                continue;
+            }
             BigDecimal balance = "CONTRACTUAL".equals(stru.basis()) ? p.contractualBalance() : p.actualBalance();
             if (balance.signum() == 0) {
                 continue;

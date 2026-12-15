@@ -50,15 +50,15 @@ class AccountingController {
                                  @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate asOf) {
         if (asOf == null) {
             return jdbc.query("""
-                    SELECT pos_id, account_id, pko_code, pos_type, currency,
+                    SELECT pos_id, account_id, pko_code, pos_type, asset, asset_kind,
                            contractual_balance, actual_balance, version
                     FROM position WHERE pko_code = ? ORDER BY pos_id""",
                     (rs, i) -> new PositionView(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                            rs.getString(5), rs.getBigDecimal(6), rs.getBigDecimal(7), rs.getLong(8)),
+                            rs.getString(5), rs.getString(6), rs.getBigDecimal(7), rs.getBigDecimal(8), rs.getLong(9)),
                     pko);
         }
         return jdbc.query("""
-                SELECT p.pos_id, p.account_id, p.pko_code, p.pos_type, p.currency,
+                SELECT p.pos_id, p.account_id, p.pko_code, p.pos_type, p.asset, p.asset_kind,
                        COALESCE(SUM(t.contractual_delta), 0.00), COALESCE(SUM(t.actual_delta), 0.00)
                 FROM position p
                 LEFT JOIN booking_tx t ON t.pos_id = p.pos_id AND t.booking_date <= ?
@@ -66,7 +66,7 @@ class AccountingController {
                 GROUP BY p.pos_id
                 ORDER BY p.pos_id""",
                 (rs, i) -> new PositionView(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
-                        rs.getString(5), rs.getBigDecimal(6), rs.getBigDecimal(7), null),
+                        rs.getString(5), rs.getString(6), rs.getBigDecimal(7), rs.getBigDecimal(8), null),
                 asOf, pko);
     }
 

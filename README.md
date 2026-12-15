@@ -26,6 +26,18 @@
 - **记账日与历史**：每条分录带 `booking_date`（请求可传 `bookingDate`，默认为业务时区 `BUSINESS_ZONE`（默认 Europe/Zurich）的当天；不能是未来，也不能早于同一 `refId` 已有的记账日）。任意日期的头寸和 GL 都由不可变分录流水回算，不需要日终快照。
 - **GL 只读**：gl-service 不存头寸，每次请求通过 accounting 的只读接口取数；科目编码在两套 BALSTRU 之间完全独立。
 
+## 业务类型与事件状态
+
+上游每次状态变化都调一次 `POST /bookings`：`TEMP_BOOKED` = 交易日（已成交未交割），`BOOKED` = 交割日，`REVERSED` = 冲正。
+
+| bizType | TEMP_BOOKED（交易日） | BOOKED（交割日） |
+|---|---|---|
+| `DEPOSIT` | — | IFRS + Local GAAP |
+| `WIRE_OUT` | 仅 IFRS（经过渡户） | IFRS 冲过渡户 + Local GAAP 一步记账 |
+| `SEC_BUY` | 仅 IFRS：现金挂过渡户，证券按数量记合同口径 | IFRS 冲过渡户、现金与证券落实际口径；Local GAAP 一步记账 |
+
+**客户买入证券（`SEC_BUY`）**：金额项 `PRINCIPAL`（现金）、可选 `FEE`、`QUANTITY`（证券数量），另需 `depotId`（客户托管账户）和 `assetId`（证券代码，如 ISIN）。证券头寸在第一次记账时按（托管账户, 证券, PKO）自动开立，客户托管头寸为贷方（银行代客户持有），银行在托管行的头寸为借方。客户证券是托管资产，**不进银行资产负债表**，所以 GL 只归集现金头寸；证券在 `GET /positions` 中按数量查看。借贷平衡按资产分别校验：美元合计为 0，每只证券的数量合计为 0。
+
 ## 接口
 
 | 服务 | 接口 | 说明 |
