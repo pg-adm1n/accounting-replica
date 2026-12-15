@@ -121,6 +121,10 @@ sequenceDiagram
 
 ```mermaid
 erDiagram
+    pko ||--o{ position : "pko_code"
+    pko ||--o{ pko_routing : "pko_code"
+    pko ||--o{ booking_rule : "pko_code"
+    pko ||--o{ booking_batch : "pko_code"
     pko_routing }o--o{ booking_rule : "按 bizType + eventStatus + PKO 选规则"
     booking_rule }o--|| system_account : "target_role 寻户（非客户角色）"
     booking_batch ||--|{ booking_tx : "一批 = 订单 + PKO + 事件状态"
@@ -130,7 +134,7 @@ erDiagram
     position {
         text pos_id PK
         text account_id
-        text pko_code
+        text pko_code FK
         text pos_type
         text asset "USD 或 ISIN"
         text asset_kind "CASH 或 SECURITY"
@@ -153,7 +157,7 @@ erDiagram
         bigint storno_of FK "唯一"
     }
     booking_rule {
-        text pko_code
+        text pko_code FK
         text biz_type
         text event_status
         text book_kind
@@ -168,6 +172,10 @@ erDiagram
     system_account {
         text role PK
         text account_id
+    }
+    pko {
+        text pko_code PK
+        text name
     }
 ```
 
@@ -199,3 +207,79 @@ erDiagram
 ```
 
 `balstru_rule` 和 accounting 的 `position` 之间没有外键：两者在不同的库里，靠 `pko_code` 和 `pos_type` 在运行时对上。
+
+## 6. Position 与 PKO
+
+每个头寸只属于一个 PKO：同一个账户、同一个资产在每个 PKO 下各有一行头寸，余额互不影响。`pko` 表是 PKO 的主数据，`position`、`pko_routing`、`booking_rule`、`booking_batch` 的 `pko_code` 都用外键指向它；`booking_tx` 通过指向 `booking_batch` 和 `position (pos_id, pko_code)` 的外键间接受约束，所以一条 IFRS 分录不可能落到 Local GAAP 的头寸上。
+
+### 一个账户，每个 PKO 一行头寸
+
+下图是种子数据，加上客户 C 买入 `US0378331005` 后自动开立的证券头寸。Local GAAP 交割日一步记账、不经过渡户，所以没有过渡户头寸。
+
+```mermaid
+flowchart LR
+    subgraph ifrs["IFRS_PKO"]
+        i_cli_a["POS_IFRS_CLI_A<br/>CLIENT_CASH · USD"]
+        i_cli_b["POS_IFRS_CLI_B<br/>CLIENT_CASH · USD"]
+        i_cli_c["POS_IFRS_CLI_C<br/>CLIENT_CASH · USD"]
+        i_bank["POS_IFRS_BANK<br/>BANK_CASH · USD"]
+        i_susp["POS_IFRS_SUSP<br/>SETTLEMENT_SUSPENSE · USD"]
+        i_fee["POS_IFRS_FEE<br/>FEE_INCOME · USD"]
+        i_dep_c["IFRS_PKO/DEP_CLIENT_C/US0378331005<br/>CLIENT_SECURITIES · 证券"]
+        i_dep_cust["IFRS_PKO/DEP_CUSTODIAN/US0378331005<br/>CUSTODY_SECURITIES · 证券"]
+    end
+
+    subgraph accts["账户 account_id"]
+        a_cli_a["ACC_CLIENT_A"]
+        a_cli_b["ACC_CLIENT_B"]
+        a_cli_c["ACC_CLIENT_C"]
+        a_bank["ACC_BANK_CASH"]
+        a_susp["ACC_SUSPENSE"]
+        a_fee["ACC_FEE_INC"]
+        a_dep_c["DEP_CLIENT_C"]
+        a_dep_cust["DEP_CUSTODIAN"]
+    end
+
+    subgraph lgaap["LOCAL_GAAP_PKO"]
+        l_cli_a["POS_LGAAP_CLI_A<br/>CLIENT_CASH · USD"]
+        l_cli_b["POS_LGAAP_CLI_B<br/>CLIENT_CASH · USD"]
+        l_cli_c["POS_LGAAP_CLI_C<br/>CLIENT_CASH · USD"]
+        l_bank["POS_LGAAP_BANK<br/>BANK_CASH · USD"]
+        l_fee["POS_LGAAP_FEE<br/>FEE_INCOME · USD"]
+        l_dep_c["LOCAL_GAAP_PKO/DEP_CLIENT_C/US0378331005<br/>CLIENT_SECURITIES · 证券"]
+        l_dep_cust["LOCAL_GAAP_PKO/DEP_CUSTODIAN/US0378331005<br/>CUSTODY_SECURITIES · 证券"]
+    end
+
+    i_cli_a --- a_cli_a --- l_cli_a
+    i_cli_b --- a_cli_b --- l_cli_b
+    i_cli_c --- a_cli_c --- l_cli_c
+    i_bank --- a_bank --- l_bank
+    i_susp --- a_susp
+    i_fee --- a_fee --- l_fee
+    i_dep_c -.- a_dep_c -.- l_dep_c
+    i_dep_cust -.- a_dep_cust -.- l_dep_cust
+```
+
+实线是种子数据里预先开好的现金头寸；虚线是证券头寸，在该 PKO 第一次记到这只证券时自动开立（IFRS 在交易日，Local GAAP 在交割日）。约束 `UNIQUE (account_id, asset, pko_code)` 保证一个账户、一个资产在一个 PKO 下只有一行。
+
+### 记账时怎么按 PKO 找到头寸
+
+```mermaid
+flowchart TB
+    req["POST /bookings<br/>bizType · eventStatus · clientAccountId · depotId · assetId · amounts"]
+    route["pko_routing<br/>(bizType, eventStatus) → 一个或多个 pko_code"]
+    req --> route
+    route --> perpko
+
+    subgraph perpko["对每个 PKO 分别执行"]
+        direction TB
+        batch["booking_batch<br/>认领 (refId, pko_code, eventStatus)"]
+        rules["booking_rule<br/>按 pko_code 取该 PKO 自己的规则"]
+        role["target_role → 账户<br/>CLIENT_ACC → clientAccountId<br/>CLIENT_DEPOT → depotId<br/>其他角色 → system_account"]
+        pos["position<br/>按 (account_id, asset, pko_code) 找头寸<br/>证券头寸不存在则自动开立"]
+        tx["booking_tx<br/>(pos_id, pko_code) 外键指向该 PKO 的头寸"]
+        batch --> rules --> role --> pos --> tx
+    end
+
+    tx --> gl["GL：每个 BALSTRU 只读一个 PKO<br/>IFRS_BS_PNL ← IFRS_PKO 合同口径<br/>LGAAP_BS_PNL ← LOCAL_GAAP_PKO 实际口径"]
+```

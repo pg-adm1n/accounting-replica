@@ -259,6 +259,22 @@ class EndToEndTest {
         }
     }
 
+    @Test
+    void pkoCodesMustNameAKnownPko() throws Exception {
+        try (Connection c = pg.getDatabase("postgres", "accounting").getConnection(); Statement s = c.createStatement()) {
+            for (String sql : new String[] {
+                    "INSERT INTO pko_routing (biz_type, event_status, pko_code) VALUES ('DEPOSIT', 'BOOKED', 'IFRS')",
+                    "INSERT INTO booking_rule (pko_code, biz_type, event_status, book_kind, target_role, side, affects_contractual, affects_actual)"
+                            + " VALUES ('IFRS', 'DEPOSIT', 'BOOKED', 'PRINCIPAL', 'BANK_CASH', 'DR', TRUE, TRUE)",
+                    "INSERT INTO position (pos_id, account_id, pko_code, pos_type) VALUES ('POS_X', 'ACC_X', 'IFRS', 'CLIENT_CASH')",
+                    "INSERT INTO booking_batch (ref_id, pko_code, event_status) VALUES ('X-1', 'IFRS', 'BOOKED')"}) {
+                assertThatThrownBy(() -> s.execute(sql))
+                        .isInstanceOf(SQLException.class)
+                        .hasMessageContaining("_pko_fk");
+            }
+        }
+    }
+
     private static HttpResponse<String> bookDirect(String refId, String bizType, String eventStatus,
                                                    String clientAccountId, String amounts) throws Exception {
         return bookDirect(refId, bizType, eventStatus, clientAccountId, amounts, null);

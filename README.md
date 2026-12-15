@@ -19,7 +19,7 @@ flowchart LR
     gl --> gldb[("gl 库")]
 ```
 
-更多图（记账时序、多 PKO 扇出、GL 下钻、数据模型）见 [docs/architecture.md](docs/architecture.md)。
+更多图（记账时序、多 PKO 扇出、GL 下钻、数据模型、Position 与 PKO 的关系）见 [docs/architecture.md](docs/architecture.md)。
 
 ## 关键约束
 
