@@ -73,10 +73,10 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 | Container | 容器 | position 的归属对象（例如账户） | 有佐证† | S9† |
 | Money account / Interim account | 资金户 / 过渡户 | booking 落在这两类账户上 | 有佐证† | S9† |
 | Ledger Container | 总账容器 | 一种 interim account，方便 balancing；之所以需要它，是因为不得直接记账到 balance account | 有佐证 | S7, S9† |
-| PKO | Position keeping occurrence | Academy 课程大纲把它列在 Book keeping 主题下 | 全称已证实†；Gemini 说的 "Object" 与之冲突 | S1† |
-| Multi-PKO | 多 PKO | 两个 LLM 都说是"平行账本 / Multi-GAAP"；公开资料没把 PKO 和会计准则联系起来 | 未证实 | — |
+| PKO | Position keeping occurrence | Academy 课程大纲把它列在 Book keeping 主题下；ACP 模拟题把 PKO 称为 booking dimensions | 全称已证实†，另有第三方佐证（已打开）；Gemini 说的 "Object" 错误，Gemini 复核时已认错 | S1†, S10 |
+| Multi-PKO | 多 PKO | 两个 LLM 都说是"平行账本 / Multi-GAAP"。Gemini 复核时引用一张 card2brain 卡片，大意是 Multi-GAAP 时在不同 PKO 上定义多套 balance structure 和 book engine；该页被 Cloudflare 拦截，未能打开核对。"Multi-PKO" 这个叫法和 "Tax PKO" 无出处 | 未证实（有待复核的第三方引用） | — |
 | Position keeping（PKP） | 头寸管理 | 官方课程名为 "Position- and Bookkeeping (PKP)"，头寸管理和记账在同一门课里 | 已证实† | S1† |
-| Position Engine | 头寸引擎 | 没有任何出处用这个名字，ChatGPT 自己也说没找到 | 未证实（看作复刻项目自己的抽象） | — |
+| Position Engine | 头寸引擎 | 没有任何出处用这个名字；ChatGPT 说没找到，Gemini 复核时也判为"找不到出处"。名字最早出现在用户原型代码 `accounting_core_v3.py` 的类名里，Gemini 沿用并写进了术语表 | 未证实（本项目的抽象，代码和文档已改称 Position keeping） | — |
 | Pillar | 预计算数据层 | Academy 课程提到 pillar、pillar 的计算，以及 offline / online 状态 | 存在已证实† | S1† |
 | Position Pillar | 头寸 pillar | 计算 Balance Pillar 需要它 | 有佐证 | S6 |
 | Collateral Pillar | 抵押品 pillar | 某些情况下计算 Balance Pillar 也需要它 | 有佐证 | S6, S9† |
@@ -87,10 +87,10 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 | Balance Account（BALACC） | 余额科目 | 对象类型 13；最底层叫 leaf，其余叫 owner | 有佐证† | S9† |
 | Business Unit | 业务单元 | 一个 BU 可以有多个 balance structure | 有佐证 | S7 |
 | General Ledger | 总账 | 即 balance structure 科目树，不是独立组件 | 部分有佐证 | S7 |
-| Storno | 冲正 | 以镜像分录冲销原分录；本次检索没找到任何 Avaloq 出处 | 未证实 | — |
+| Storno | 冲正 | ACP 模拟题里有工作流状态 "Reversed/Storno"；"禁止改删、只追加镜像分录"的机制没有出处 | 名称有佐证（已打开）；机制未证实 | S10 |
 | Reclassification（按余额正负） | 重分类 | 例如存款透支后转到资产侧 | 未证实 | — |
 | Cost Engine | 费用引擎 | 评估 COST_RULE，在记账之前执行 | 有佐证 | S6 |
-| Lot accounting | 批次核算 | FIFO、加权平均等 | 未证实 | — |
+| Lot accounting | 批次核算 | FIFO、加权平均等。Avaloq 官网一则美国税务岗位招聘要求 "tax-lot accounting" 知识；Gemini 另引 card2brain 卡片（未能打开） | 弱佐证：只说明业务上需要，不说明产品如何实现 | S12 |
 | Contractual vs Actual position | 合同头寸 / 实际头寸 | 交易日口径和交割日口径 | 未证实（有佐证的是另一组相关概念：交易制 / 起息日制记账） | — |
 | Closing / EOD / EOP / Job Net | 结账 / 日终 / 期末 / 作业网 | ChatGPT 说出自 Academy 的 Technical Operations 课程，未核实 | 未证实（closing 一词本身见 S2†） | S2† |
 | OBJ / DOC / mem_doc | 对象层 / 单据层 / 内存单据层 | 对象在 obj（kernel）层；修改数据走 mem_doc 层，例如修改 BP 用 mem_doc_bp | 有佐证 | S6, S7 |
@@ -255,6 +255,27 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 | 11 | 认证名称 | ACCP = Avaloq Certified Customization Professional | — | 有名为 "Avaloq ACCP" 的卡片集，但这个全称未证实 |
 | 12 | ACPC Student Book | 给了 Scribd 链接 | — | 属于未授权上传的版权材料，本文不使用、不链接 |
 
+### 5.1 Gemini ground check（2026-12-14）
+
+在原 Gemini 对话里让它用 Google 搜索逐条核对自己先前的 12 条说法，给出处 URL 和原文引用。它的分级：A = 官方资料直接支持，B = 只有第三方资料，C = 找不到出处，D = 有资料矛盾。随后由主会话逐个打开它给的链接核对。
+
+| # | Gemini 先前的说法 | Gemini 自评 | 主会话核对 | 本文结论 |
+|---|---|---|---|---|
+| 1 | Position Engine 是 Avaloq 组件、头寸唯一写入口 | C | 无出处可查。它说名字是自己拼造的，与对话记录不符：它第一条回答写的是"直接复用 accounting_core_v3.py 中的 PositionEngine"，类名早于该回答 | 未证实；本项目抽象 |
+| 2 | PKO = Position Keeping Object | D | ProProfs 模拟题原文为 "Position Keeping Occurrence"，已打开核对 [S10] | 错误，以 occurrence 为准 |
+| 3 | Book Engine、Balance Engine 是官方用语 | B | 官方宣传册的措辞是 "booking and balance engine"（仍是搜索摘要 [S2†]）；"Book Engine" 的卡片原文在 card2brain，未能打开 | 维持原判 |
+| 4 | Contractual / Actual 双口径 | C | — | 未证实 |
+| 5 | Storno 只追加镜像分录 | C | ProProfs 只有 "Reversed/Storno" 状态名 [S10] | 名称有佐证，机制未证实 |
+| 6 | Book Kind 对应 CODE_BOOK_KIND | B | 出处是 Scribd 教材（不使用）和 card2brain（未能打开） | 未证实 |
+| 7 | BALACC_LD、BALSTRU_RULE_LD | B | 它引的 freelancermap 招聘页里没有这两个名字，只有 BALACC、BALSTRU、BE_BOOK_RULE、BE_POS_RULE [S11]；另引的 card2brain 未能打开 | 维持原判（有佐证，依据仍是 S6、S7） |
+| 8 | Availability Engine 预占 | C | — | 未证实 |
+| 9 | 支持 Lot accounting | B | Avaloq 官网招聘页确有 "tax-lot accounting" [S12]；card2brain 未能打开 | 弱佐证 |
+| 10 | Multi-PKO 用于 Multi-GAAP 和 Tax PKO | B（Tax PKO 为 C） | card2brain 未能打开 | 未证实 |
+| 11 | Closing 前以 Temporary booking 记账 | A | 与 S2† 摘要一致，原文是 "temporary transactions" | 维持原判 |
+| 12 | Primary / Rule-based booking | B | card2brain 未能打开 | 未证实 |
+
+要点：Gemini 自评为 B 的条目大多依赖 card2brain 和 Scribd。前者被 Cloudflare 人机验证拦截（未绕过），后者不使用，所以这些条目在本文里不升级。新增可打开的来源只有 S10–S12。
+
 ---
 
 ## 6. 公开资料回答不了的问题
@@ -286,8 +307,11 @@ Balance Pillar：显示余额要靠它 → 资产负债表（Task 214 Balance Sh
 | S7 | card2brain "Avaloq ACCP (Complete Questions 2020)"：https://card2brain.ch/box/20201126_avaloq_qa | 学习卡片 | 子 agent 已打开；主会话遇到 Cloudflare 验证，未复核 |
 | S8 | card2brain "AVQ SWISSC"：https://card2brain.ch/box/avq_swissc2 | 学习卡片 | 只看到搜索摘要 |
 | S9 | card2brain "Avaloq ACP" 与 "Avaloq ACCP" 的分页结果（offset 32 / 188 / 220 等） | 学习卡片 | 只看到搜索摘要 |
+| S10 | ProProfs "ACP Mock Exams by Al Quintos"：https://www.proprofs.com/quiz-school/story.php?title=acp-mock-exams-by-al-quintos | 第三方（模拟题） | 主会话 2026-12-14 已打开，原文核对 |
+| S11 | freelancermap 招聘 "Accounting Specialist Avaloq (m/f/d)"：https://www.freelancermap.com/project/accounting-specialist-avaloq-m-f-d-3054377 | 第三方（招聘） | 主会话 2026-12-14 已打开 |
+| S12 | Avaloq 官网招聘 "Senior Business Analyst US Tax"：https://www.avaloq.com/careers/job-openings/senior-business-analyst-us-tax-fort-lauderdale-744000156522639 | 官方（招聘，非产品文档） | 主会话 2026-12-14 已打开 |
 
-搜索结果里出现过、但没有使用的：Coggle、Docsity、ProProfs、Cram.com 的 Avaloq 卡片（未打开），以及 Scribd 上的 ACPC Student Book（未授权上传，刻意不用）。
+搜索结果里出现过、但没有使用的：Coggle、Docsity、Cram.com 的 Avaloq 卡片（未打开），以及 Scribd 上的 ACPC Student Book（未授权上传，刻意不用）。
 
 ---
 
