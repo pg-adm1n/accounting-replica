@@ -14,6 +14,7 @@ import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDate;
 import java.util.Map;
 import java.util.TreeMap;
 import org.junit.jupiter.api.AfterAll;
@@ -34,6 +35,28 @@ class EndToEndTest {
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private static final String WIRE = "ORD-2";
+    private static final LocalDate DEPOSIT_DAY = LocalDate.now().minusDays(3);
+    private static final LocalDate TRADE_DAY = LocalDate.now().minusDays(2);
+    private static final LocalDate SETTLEMENT_DAY = LocalDate.now().minusDays(1);
+
+    private static final Map<String, String> IFRS_EMPTY = Map.of(
+            "1000", "0.00", "1010", "0.00", "1020", "0.00", "2000", "0.00", "2010", "0.00", "2020", "0.00",
+            "4000", "0.00", "4010", "0.00");
+    private static final Map<String, String> IFRS_AFTER_DEPOSIT = Map.of(
+            "1000", "10000.00", "1010", "10000.00", "1020", "0.00", "2000", "10000.00", "2010", "10000.00",
+            "2020", "0.00", "4000", "0.00", "4010", "0.00");
+    private static final Map<String, String> IFRS_TRADE_DATE = Map.of(
+            "1000", "12015.00", "1010", "10000.00", "1020", "2015.00", "2000", "12000.00", "2010", "10000.00",
+            "2020", "2000.00", "4000", "15.00", "4010", "15.00");
+    private static final Map<String, String> IFRS_SETTLED = Map.of(
+            "1000", "10015.00", "1010", "8000.00", "1020", "2015.00", "2000", "10000.00", "2010", "10000.00",
+            "2020", "0.00", "4000", "15.00", "4010", "15.00");
+    private static final Map<String, String> LGAAP_AFTER_DEPOSIT = Map.of(
+            "A000", "10000.00", "A100", "10000.00", "A200", "0.00", "L000", "10000.00", "L100", "10000.00",
+            "P000", "0.00", "P100", "0.00");
+    private static final Map<String, String> LGAAP_SETTLED = Map.of(
+            "A000", "10015.00", "A100", "8000.00", "A200", "2015.00", "L000", "10000.00", "L100", "10000.00",
+            "P000", "15.00", "P100", "15.00");
     private static final String WIRE_AMOUNTS = "{\"PRINCIPAL\": 2000.00, \"FEE\": 15.00}";
 
     private static EmbeddedPostgres pg;
@@ -66,52 +89,70 @@ class EndToEndTest {
 
     @Test
     void depositWireOutSettleAndStorno() throws Exception {
-        assertBooked(bookDirect("ORD-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 10000.00}"));
-        assertBooked(bookDirect(WIRE, "WIRE_OUT", "TEMP_BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS));
+        assertBooked(bookDirect("ORD-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 10000.00}", DEPOSIT_DAY));
+        assertBooked(bookDirect(WIRE, "WIRE_OUT", "TEMP_BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS, TRADE_DAY));
 
         // Stage 1, trade date: IFRS books the overdraft, suspense and fee; Local GAAP waits for settlement.
-        Map<String, String> ifrsTradeDate = Map.of(
-                "1000", "12015.00", "1010", "10000.00", "1020", "2015.00",
-                "2000", "12000.00", "2010", "10000.00", "2020", "2000.00",
-                "4000", "15.00", "4010", "15.00");
-        assertGl("IFRS_BS_PNL", ifrsTradeDate);
-        assertGl("LGAAP_BS_PNL", Map.of(
-                "A000", "10000.00", "A100", "10000.00", "A200", "0.00",
-                "L000", "10000.00", "L100", "10000.00", "P000", "0.00", "P100", "0.00"));
+        assertGl("IFRS_BS_PNL", null, IFRS_TRADE_DATE);
+        assertGl("LGAAP_BS_PNL", null, LGAAP_AFTER_DEPOSIT);
 
         // Replaying a booking posts nothing and changes no balance.
-        HttpResponse<String> replay = bookDirect(WIRE, "WIRE_OUT", "TEMP_BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS);
+        HttpResponse<String> replay = bookDirect(WIRE, "WIRE_OUT", "TEMP_BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS, TRADE_DAY);
         assertThat(replay.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(replay.body()).get("postedTxIdsByPko").isEmpty()).isTrue();
-        assertGl("IFRS_BS_PNL", ifrsTradeDate);
+        assertGl("IFRS_BS_PNL", null, IFRS_TRADE_DATE);
 
-        assertBooked(bookDirect(WIRE, "WIRE_OUT", "BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS));
+        assertBooked(bookDirect(WIRE, "WIRE_OUT", "BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS, SETTLEMENT_DAY));
 
         // Stage 2, settlement: both standards converge, each with its own account codes.
-        assertGl("IFRS_BS_PNL", Map.of(
-                "1000", "10015.00", "1010", "8000.00", "1020", "2015.00",
-                "2000", "10000.00", "2010", "10000.00", "2020", "0.00",
-                "4000", "15.00", "4010", "15.00"));
-        assertGl("LGAAP_BS_PNL", Map.of(
-                "A000", "10015.00", "A100", "8000.00", "A200", "2015.00",
-                "L000", "10000.00", "L100", "10000.00", "P000", "15.00", "P100", "15.00"));
+        assertGl("IFRS_BS_PNL", null, IFRS_SETTLED);
+        assertGl("LGAAP_BS_PNL", null, LGAAP_SETTLED);
 
+        // An order's journal never goes back in time.
+        assertRejected(bookDirect(WIRE, "WIRE_OUT", "REVERSED", "ACC_CLIENT_B", "{}", TRADE_DAY), "before " + SETTLEMENT_DAY);
         assertBooked(bookDirect(WIRE, "WIRE_OUT", "REVERSED", "ACC_CLIENT_B", "{}"));
 
         // Stage 3, Storno across both PKOs: back to the state after the deposit.
-        assertGl("IFRS_BS_PNL", Map.of(
-                "1000", "10000.00", "1010", "10000.00", "1020", "0.00",
-                "2000", "10000.00", "2010", "10000.00", "2020", "0.00",
-                "4000", "0.00", "4010", "0.00"));
-        assertGl("LGAAP_BS_PNL", Map.of(
-                "A000", "10000.00", "A100", "10000.00", "A200", "0.00",
-                "L000", "10000.00", "L100", "10000.00", "P000", "0.00", "P100", "0.00"));
+        assertGl("IFRS_BS_PNL", null, IFRS_AFTER_DEPOSIT);
+        assertGl("LGAAP_BS_PNL", null, LGAAP_AFTER_DEPOSIT);
 
         // A reversed order is closed: nothing booked now could ever be reversed. A repeated Storno is a no-op.
         assertRejected(bookDirect(WIRE, "WIRE_OUT", "BOOKED", "ACC_CLIENT_B", WIRE_AMOUNTS), "already reversed");
         HttpResponse<String> stornoAgain = bookDirect(WIRE, "WIRE_OUT", "REVERSED", "ACC_CLIENT_B", "{}");
         assertThat(stornoAgain.statusCode()).isEqualTo(200);
         assertThat(JSON.readTree(stornoAgain.body()).get("postedTxIdsByPko").isEmpty()).isTrue();
+
+        // History: the immutable journal rebuilds the GL as it stood at the end of each day.
+        assertGl("IFRS_BS_PNL", DEPOSIT_DAY.minusDays(1), IFRS_EMPTY);
+        assertGl("IFRS_BS_PNL", DEPOSIT_DAY, IFRS_AFTER_DEPOSIT);
+        assertGl("IFRS_BS_PNL", TRADE_DAY, IFRS_TRADE_DATE);
+        assertGl("LGAAP_BS_PNL", TRADE_DAY, LGAAP_AFTER_DEPOSIT);
+        assertGl("IFRS_BS_PNL", SETTLEMENT_DAY, IFRS_SETTLED);
+        assertGl("LGAAP_BS_PNL", SETTLEMENT_DAY, LGAAP_SETTLED);
+        assertGl("IFRS_BS_PNL", LocalDate.now(), IFRS_AFTER_DEPOSIT);
+
+        // Drill-down: overdraft account -> the position behind it and the rule side it matched -> its journal lines.
+        JsonNode overdraft = getJson(url(gl) + "/gl/IFRS_BS_PNL/accounts/1020?asOf=" + TRADE_DAY);
+        assertThat(overdraft.get("amount").decimalValue()).isEqualByComparingTo("2015.00");
+        assertThat(overdraft.get("contributions")).hasSize(1);
+        JsonNode cli = overdraft.get("contributions").get(0);
+        assertThat(cli.get("posId").asString()).isEqualTo("POS_IFRS_CLI_B");
+        assertThat(cli.get("ruleSide").asString()).isEqualTo("DEBIT");
+        JsonNode cliLines = getJson(url(accounting) + "/bookings?posId=POS_IFRS_CLI_B&asOf=" + TRADE_DAY);
+        assertThat(cliLines).hasSize(2);
+        assertThat(cliLines.get(0).get("bookingDate").asString()).isEqualTo(TRADE_DAY.toString());
+        // An owner account drills into every leaf below it.
+        assertThat(getJson(url(gl) + "/gl/IFRS_BS_PNL/accounts/1000?asOf=" + TRADE_DAY).get("contributions")).hasSize(2);
+        // The whole order across both PKOs: 9 IFRS + 4 Local GAAP lines, each mirrored once by the Storno.
+        JsonNode orderLines = getJson(url(accounting) + "/bookings?refId=" + WIRE);
+        assertThat(orderLines).hasSize(26);
+        long mirrors = 0;
+        for (JsonNode line : orderLines) {
+            if (!line.get("stornoOf").isNull()) {
+                mirrors++;
+            }
+        }
+        assertThat(mirrors).isEqualTo(13);
     }
 
     @Test
@@ -125,6 +166,7 @@ class EndToEndTest {
         assertRejected(bookDirect("V-1", "DEPOSIT", "TEMP_BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}"), "No PKO routing");
         assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_UNKNOWN", "{\"PRINCIPAL\": 1.00}"), "No position for account ACC_UNKNOWN");
         assertRejected(bookDirect("V-1", null, "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}"), "required");
+        assertRejected(bookDirect("V-1", "DEPOSIT", "BOOKED", "ACC_CLIENT_A", "{\"PRINCIPAL\": 1.00}", LocalDate.now().plusDays(1)), "in the future");
         assertThat(accountingRows("SELECT count(*) FROM booking_batch WHERE ref_id = 'V-1'")).isZero();
     }
 
@@ -142,9 +184,21 @@ class EndToEndTest {
 
     private static HttpResponse<String> bookDirect(String refId, String bizType, String eventStatus,
                                                    String clientAccountId, String amounts) throws Exception {
+        return bookDirect(refId, bizType, eventStatus, clientAccountId, amounts, null);
+    }
+
+    private static HttpResponse<String> bookDirect(String refId, String bizType, String eventStatus,
+                                                   String clientAccountId, String amounts, LocalDate bookingDate) throws Exception {
         return post(url(accounting) + "/bookings", """
-                {"refId": "%s", "bizType": %s, "eventStatus": "%s", "clientAccountId": "%s", "amounts": %s}"""
-                .formatted(refId, bizType == null ? "null" : '"' + bizType + '"', eventStatus, clientAccountId, amounts));
+                {"refId": "%s", "bizType": %s, "eventStatus": "%s", "clientAccountId": "%s", "amounts": %s, "bookingDate": %s}"""
+                .formatted(refId, bizType == null ? "null" : '"' + bizType + '"', eventStatus, clientAccountId, amounts,
+                        bookingDate == null ? "null" : '"' + bookingDate.toString() + '"'));
+    }
+
+    private static JsonNode getJson(String uri) throws Exception {
+        HttpResponse<String> res = get(uri);
+        assertThat(res.statusCode()).as(res.body()).isEqualTo(200);
+        return JSON.readTree(res.body());
     }
 
     private static void assertBooked(HttpResponse<String> res) {
@@ -181,15 +235,13 @@ class EndToEndTest {
 
 
 
-    private static void assertGl(String balstruId, Map<String, String> expected) throws Exception {
-        HttpResponse<String> res = get(url(gl) + "/gl/" + balstruId);
-        assertThat(res.statusCode()).as(res.body()).isEqualTo(200);
-        JsonNode report = JSON.readTree(res.body());
+    private static void assertGl(String balstruId, LocalDate asOf, Map<String, String> expected) throws Exception {
+        JsonNode report = getJson(url(gl) + "/gl/" + balstruId + (asOf == null ? "" : "?asOf=" + asOf));
         Map<String, String> actual = new TreeMap<>();
         for (JsonNode account : report.get("accounts")) {
             actual.put(account.get("balaccId").asString(), account.get("amount").decimalValue().setScale(2).toPlainString());
         }
-        assertThat(actual).as(balstruId).isEqualTo(new TreeMap<>(expected));
+        assertThat(actual).as(balstruId + " as of " + asOf).isEqualTo(new TreeMap<>(expected));
         assertThat(report.get("balanced").asBoolean()).as(balstruId + " trial balance").isTrue();
         assertThat(report.get("assets").decimalValue()).isEqualByComparingTo(new BigDecimal(expected.get(
                 balstruId.startsWith("IFRS") ? "1000" : "A000")));

@@ -8,7 +8,7 @@
 | 服务 | 端口 | 职责 | 数据 |
 |---|---|---|---|
 | `accounting-service` | 8082 | Book Engine + Position Engine：PKO 路由扇出、规则展开、寻户、不可变分录、头寸、跨 PKO Storno。**头寸的唯一写入方** | `accounting` |
-| `gl-service` | 8083 | Balance Engine：按 BALSTRU 只读拉取某个 PKO 的头寸，正负重分类、科目树汇总、试算平衡 | `gl` |
+| `gl-service` | 8083 | Balance Engine：按 BALSTRU 只读拉取某个 PKO 的头寸，正负重分类、科目树汇总、试算平衡；支持按日期查历史和科目下钻 | `gl` |
 
 ```
 上游（订单/事件） ──POST /bookings──▶ accounting-service ◀──GET /positions?pko=── gl-service
@@ -22,11 +22,24 @@
 - **按订单串行、冲正即关闭**：同一 `refId` 的记账用 advisory lock 串行；一旦 `REVERSED`，该 `refId` 的任何新记账都被拒绝。
 - **拒绝空账和错账**：没有对应规则的金额项目、一行分录都不产生的请求、落到非客户头寸的客户角色、超出 `NUMERIC(19,2)` 的金额，一律 422。
 - **分录不可变**：`booking_tx` 的 UPDATE / DELETE / TRUNCATE 由数据库触发器拒绝；冲正只能追加镜像分录，`storno_of` 唯一约束保证每条分录最多被冲正一次。
+- **记账日与历史**：每条分录带 `booking_date`（请求可传 `bookingDate`，默认当天；不能是未来，也不能早于同一 `refId` 已有的记账日）。任意日期的头寸和 GL 都由不可变分录流水回算，不需要日终快照。
 - **GL 只读**：gl-service 不存头寸，每次请求通过 accounting 的只读接口取数；科目编码在两套 BALSTRU 之间完全独立。
+
+## 接口
+
+| 服务 | 接口 | 说明 |
+|---|---|---|
+| accounting | `POST /bookings` | 提交事件状态记账；`REVERSED` 触发 Storno |
+| accounting | `GET /positions?pko=&asOf=` | 实时头寸，或回算到某日日终的头寸 |
+| accounting | `GET /bookings?refId=` / `?posId=&asOf=` | 某订单在所有 PKO 的分录，或某头寸的分录 |
+| gl | `GET /gl/{balstruId}?asOf=` | 科目树、试算平衡，可按日期查历史 |
+| gl | `GET /gl/{balstruId}/accounts/{balaccId}?asOf=` | 下钻：该科目由哪些头寸、经哪条规则（借方/贷方）构成；父科目汇总其下所有叶子 |
+
+下钻链路：GL 科目 → `contributions[].posId` → `GET /bookings?posId=` → 分录的 `refId` → `GET /bookings?refId=`。
 
 ## 构建与测试
 
-需要 JDK 21+ 和 Maven。端到端测试用内嵌 Postgres 同时启动两个服务，跑完存款 → 汇出（交易日）→ 交割 → Storno 全流程，并在每一步核对 IFRS 和 Local GAAP 两套总账：
+需要 JDK 21+ 和 Maven。端到端测试用内嵌 Postgres 同时启动两个服务，按不同记账日跑完存款 → 汇出（交易日）→ 交割 → Storno，在每一步以及事后按每个日期核对 IFRS 和 Local GAAP 两套总账，并验证下钻链路：
 
 ```bash
 mvn verify

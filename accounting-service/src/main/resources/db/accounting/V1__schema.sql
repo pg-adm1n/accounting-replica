@@ -55,6 +55,7 @@ CREATE TABLE booking_tx (
     event_status      TEXT NOT NULL,
     pos_id            TEXT NOT NULL,
     book_kind         TEXT NOT NULL,
+    booking_date      DATE NOT NULL,
     contractual_delta NUMERIC(19, 2) NOT NULL,
     actual_delta      NUMERIC(19, 2) NOT NULL,
     storno_of         BIGINT UNIQUE REFERENCES booking_tx (tx_id),
@@ -64,6 +65,7 @@ CREATE TABLE booking_tx (
 );
 
 CREATE INDEX booking_tx_ref ON booking_tx (ref_id);
+CREATE INDEX booking_tx_pos_date ON booking_tx (pos_id, booking_date);
 
 CREATE FUNCTION forbid_journal_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

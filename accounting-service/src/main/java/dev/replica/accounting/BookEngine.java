@@ -3,6 +3,7 @@ package dev.replica.accounting;
 import dev.replica.common.BookingRequest;
 import dev.replica.common.BookingResult;
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -46,13 +47,16 @@ public class BookEngine {
     @Transactional
     public BookingResult book(BookingRequest req) {
         validate(req);
+        LocalDate bookingDate = req.bookingDate() == null ? LocalDate.now() : req.bookingDate();
         // One booking per order at a time, so a posting and a Storno of the same order cannot interleave.
         jdbc.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", req.refId());
-        Map<String, List<Long>> posted = REVERSED.equals(req.eventStatus()) ? storno(req.refId()) : post(req);
+        Map<String, List<Long>> posted = REVERSED.equals(req.eventStatus())
+                ? storno(req.refId(), bookingDate)
+                : post(req, bookingDate);
         return new BookingResult(req.refId(), req.eventStatus(), posted);
     }
 
-    private Map<String, List<Long>> post(BookingRequest req) {
+    private Map<String, List<Long>> post(BookingRequest req, LocalDate bookingDate) {
         List<String> pkos = jdbc.queryForList(
                 "SELECT pko_code FROM pko_routing WHERE biz_type = ? AND event_status = ? ORDER BY pko_code",
                 String.class, req.bizType(), req.eventStatus());
@@ -102,13 +106,13 @@ public class BookEngine {
             if (lines.isEmpty()) {
                 throw rejected("Nothing to book for (%s, %s) in %s".formatted(req.bizType(), req.eventStatus(), pko));
             }
-            posted.put(pko, append(req.refId(), pko, req.eventStatus(), lines));
+            posted.put(pko, append(req.refId(), pko, req.eventStatus(), bookingDate, lines));
         }
         return posted;
     }
 
     /** Mirrors every not-yet-reversed line of refId, across all PKOs, in this one transaction. */
-    private Map<String, List<Long>> storno(String refId) {
+    private Map<String, List<Long>> storno(String refId, LocalDate bookingDate) {
         Map<String, List<Line>> mirrorsByPko = new LinkedHashMap<>();
         jdbc.query("""
                 SELECT t.tx_id, t.pko_code, t.pos_id, t.book_kind, t.contractual_delta, t.actual_delta
@@ -125,7 +129,7 @@ public class BookEngine {
         Map<String, List<Long>> posted = new LinkedHashMap<>();
         mirrorsByPko.forEach((pko, mirrors) -> {
             if (claimBatch(refId, pko, REVERSED)) {
-                posted.put(pko, append(refId, pko, REVERSED, mirrors));
+                posted.put(pko, append(refId, pko, REVERSED, bookingDate, mirrors));
             }
         });
         return posted;
@@ -138,7 +142,12 @@ public class BookEngine {
                 ON CONFLICT DO NOTHING""", refId, pko, eventStatus) == 1;
     }
 
-    private List<Long> append(String refId, String pko, String eventStatus, List<Line> lines) {
+    private List<Long> append(String refId, String pko, String eventStatus, LocalDate bookingDate, List<Line> lines) {
+        // Journal dates of one order never go backwards, so as-of-date views replay it in a meaningful order.
+        LocalDate latest = jdbc.queryForObject("SELECT max(booking_date) FROM booking_tx WHERE ref_id = ?", LocalDate.class, refId);
+        if (latest != null && bookingDate.isBefore(latest)) {
+            throw rejected("bookingDate %s is before %s, the latest booking of %s".formatted(bookingDate, latest, refId));
+        }
         BigDecimal contractualNet = lines.stream().map(Line::contractualDelta).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal actualNet = lines.stream().map(Line::actualDelta).reduce(BigDecimal.ZERO, BigDecimal::add);
         if (contractualNet.signum() != 0 || actualNet.signum() != 0) {
@@ -150,11 +159,11 @@ public class BookEngine {
         Map<String, BigDecimal[]> netByPosition = new TreeMap<>();
         for (Line line : lines) {
             txIds.add(jdbc.queryForObject("""
-                    INSERT INTO booking_tx (ref_id, pko_code, event_status, pos_id, book_kind,
+                    INSERT INTO booking_tx (ref_id, pko_code, event_status, pos_id, book_kind, booking_date,
                                             contractual_delta, actual_delta, storno_of)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING tx_id""", Long.class,
-                    refId, pko, eventStatus, line.posId(), line.bookKind(),
+                    refId, pko, eventStatus, line.posId(), line.bookKind(), bookingDate,
                     line.contractualDelta(), line.actualDelta(), line.stornoOf()));
             BigDecimal[] net = netByPosition.computeIfAbsent(line.posId(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
             net[0] = net[0].add(line.contractualDelta());
@@ -193,6 +202,9 @@ public class BookEngine {
         }
         if (req.amounts() == null) {
             throw rejected("amounts is required");
+        }
+        if (req.bookingDate() != null && req.bookingDate().isAfter(LocalDate.now())) {
+            throw rejected("bookingDate %s is in the future".formatted(req.bookingDate()));
         }
         req.amounts().forEach((kind, amount) -> {
             if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2
