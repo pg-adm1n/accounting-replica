@@ -1,0 +1,184 @@
+package dev.replica.accounting;
+
+import dev.replica.common.BookingRequest;
+import dev.replica.common.BookingResult;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
+/**
+ * Multi-PKO Book Engine and Position Engine in one transaction boundary.
+ *
+ * <p>Sign convention: every delta is debit-positive (DR = +amount, CR = -amount), so each
+ * (refId, PKO, eventStatus) batch must net to zero on both the contractual and the actual basis.
+ * Idempotency: a batch is claimed in {@code booking_batch} before posting; a replay finds the
+ * claim and posts nothing.
+ */
+@Service
+public class BookEngine {
+
+    static final String REVERSED = "REVERSED";
+    private static final String CLIENT_ROLE = "CLIENT_ACC";
+
+    private final JdbcTemplate jdbc;
+
+    public BookEngine(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    private record Rule(String bookKind, String targetRole, String side, boolean affectsContractual, boolean affectsActual) {
+    }
+
+    private record Line(String posId, String bookKind, BigDecimal contractualDelta, BigDecimal actualDelta, Long stornoOf) {
+    }
+
+    @Transactional
+    public BookingResult book(BookingRequest req) {
+        validate(req);
+        Map<String, List<Long>> posted = REVERSED.equals(req.eventStatus()) ? storno(req.refId()) : post(req);
+        return new BookingResult(req.refId(), req.eventStatus(), posted);
+    }
+
+    private Map<String, List<Long>> post(BookingRequest req) {
+        List<String> pkos = jdbc.queryForList(
+                "SELECT pko_code FROM pko_routing WHERE biz_type = ? AND event_status = ? ORDER BY pko_code",
+                String.class, req.bizType(), req.eventStatus());
+        if (pkos.isEmpty()) {
+            throw rejected("No PKO routing for (%s, %s)".formatted(req.bizType(), req.eventStatus()));
+        }
+        Map<String, List<Long>> posted = new LinkedHashMap<>();
+        for (String pko : pkos) {
+            if (!claimBatch(req.refId(), pko, req.eventStatus())) {
+                continue;
+            }
+            List<Rule> rules = jdbc.query("""
+                    SELECT book_kind, target_role, side, affects_contractual, affects_actual
+                    FROM booking_rule
+                    WHERE pko_code = ? AND biz_type = ? AND event_status = ?
+                    ORDER BY rule_id""",
+                    (rs, i) -> new Rule(rs.getString(1), rs.getString(2), rs.getString(3), rs.getBoolean(4), rs.getBoolean(5)),
+                    pko, req.bizType(), req.eventStatus());
+            if (rules.isEmpty()) {
+                throw rejected("No booking rules for (%s, %s, %s)".formatted(pko, req.bizType(), req.eventStatus()));
+            }
+            List<Line> lines = new ArrayList<>();
+            for (Rule rule : rules) {
+                BigDecimal amount = req.amounts().get(rule.bookKind());
+                if (amount == null) {
+                    continue;
+                }
+                BigDecimal signed = "DR".equals(rule.side()) ? amount : amount.negate();
+                lines.add(new Line(
+                        resolvePosition(rule.targetRole(), req.clientAccountId(), pko),
+                        rule.bookKind(),
+                        rule.affectsContractual() ? signed : BigDecimal.ZERO,
+                        rule.affectsActual() ? signed : BigDecimal.ZERO,
+                        null));
+            }
+            posted.put(pko, append(req.refId(), pko, req.eventStatus(), lines));
+        }
+        return posted;
+    }
+
+    /** Mirrors every not-yet-reversed line of refId, across all PKOs, in this one transaction. */
+    private Map<String, List<Long>> storno(String refId) {
+        Map<String, List<Line>> mirrorsByPko = new LinkedHashMap<>();
+        jdbc.query("""
+                SELECT t.tx_id, t.pko_code, t.pos_id, t.book_kind, t.contractual_delta, t.actual_delta
+                FROM booking_tx t
+                WHERE t.ref_id = ? AND t.storno_of IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM booking_tx s WHERE s.storno_of = t.tx_id)
+                ORDER BY t.pko_code, t.tx_id""",
+                rs -> {
+                    mirrorsByPko.computeIfAbsent(rs.getString(2), k -> new ArrayList<>()).add(new Line(
+                            rs.getString(3), rs.getString(4),
+                            rs.getBigDecimal(5).negate(), rs.getBigDecimal(6).negate(), rs.getLong(1)));
+                },
+                refId);
+        Map<String, List<Long>> posted = new LinkedHashMap<>();
+        mirrorsByPko.forEach((pko, mirrors) -> {
+            if (claimBatch(refId, pko, REVERSED)) {
+                posted.put(pko, append(refId, pko, REVERSED, mirrors));
+            }
+        });
+        return posted;
+    }
+
+    /** True if this call claimed the batch; false if it was already booked. */
+    private boolean claimBatch(String refId, String pko, String eventStatus) {
+        return jdbc.update("""
+                INSERT INTO booking_batch (ref_id, pko_code, event_status) VALUES (?, ?, ?)
+                ON CONFLICT DO NOTHING""", refId, pko, eventStatus) == 1;
+    }
+
+    private List<Long> append(String refId, String pko, String eventStatus, List<Line> lines) {
+        BigDecimal contractualNet = lines.stream().map(Line::contractualDelta).reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal actualNet = lines.stream().map(Line::actualDelta).reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (contractualNet.signum() != 0 || actualNet.signum() != 0) {
+            throw rejected("Unbalanced booking for (%s, %s, %s): contractual net %s, actual net %s"
+                    .formatted(refId, pko, eventStatus, contractualNet, actualNet));
+        }
+        List<Long> txIds = new ArrayList<>();
+        // TreeMap: positions are always locked in pos_id order, so concurrent bookings cannot deadlock.
+        Map<String, BigDecimal[]> netByPosition = new TreeMap<>();
+        for (Line line : lines) {
+            txIds.add(jdbc.queryForObject("""
+                    INSERT INTO booking_tx (ref_id, pko_code, event_status, pos_id, book_kind,
+                                            contractual_delta, actual_delta, storno_of)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING tx_id""", Long.class,
+                    refId, pko, eventStatus, line.posId(), line.bookKind(),
+                    line.contractualDelta(), line.actualDelta(), line.stornoOf()));
+            BigDecimal[] net = netByPosition.computeIfAbsent(line.posId(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
+            net[0] = net[0].add(line.contractualDelta());
+            net[1] = net[1].add(line.actualDelta());
+        }
+        netByPosition.forEach((posId, net) -> jdbc.update("""
+                UPDATE position
+                SET contractual_balance = contractual_balance + ?, actual_balance = actual_balance + ?,
+                    version = version + 1
+                WHERE pos_id = ?""", net[0], net[1], posId));
+        return txIds;
+    }
+
+    private String resolvePosition(String role, String clientAccountId, String pko) {
+        String accountId = CLIENT_ROLE.equals(role)
+                ? clientAccountId
+                : jdbc.queryForList("SELECT account_id FROM system_account WHERE role = ?", String.class, role)
+                        .stream().findFirst()
+                        .orElseThrow(() -> rejected("No system account for role " + role));
+        return jdbc.queryForList("SELECT pos_id FROM position WHERE account_id = ? AND pko_code = ?", String.class, accountId, pko)
+                .stream().findFirst()
+                .orElseThrow(() -> rejected("No position for account %s in %s".formatted(accountId, pko)));
+    }
+
+    private static void validate(BookingRequest req) {
+        if (isBlank(req.refId()) || isBlank(req.bizType()) || isBlank(req.eventStatus()) || isBlank(req.clientAccountId())) {
+            throw rejected("refId, bizType, eventStatus and clientAccountId are required");
+        }
+        if (req.amounts() == null) {
+            throw rejected("amounts is required");
+        }
+        req.amounts().forEach((kind, amount) -> {
+            if (amount == null || amount.signum() <= 0 || amount.scale() > 2) {
+                throw rejected("Amount for %s must be positive with at most 2 decimals".formatted(kind));
+            }
+        });
+    }
+
+    private static boolean isBlank(String s) {
+        return s == null || s.isBlank();
+    }
+
+    static ResponseStatusException rejected(String reason) {
+        return new ResponseStatusException(HttpStatus.UNPROCESSABLE_CONTENT, reason);
+    }
+}

@@ -1,0 +1,14 @@
+server:
+  port: 8082
+spring:
+  application:
+    name: accounting-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/accounting}
+    username: ${DB_USER:replica}
+    password: ${DB_PASSWORD:replica}
+  flyway:
+    locations: classpath:db/accounting
+  mvc:
+    problemdetails:
+      enabled: true

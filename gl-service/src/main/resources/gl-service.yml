@@ -1,0 +1,16 @@
+server:
+  port: 8083
+spring:
+  application:
+    name: gl-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/gl}
+    username: ${DB_USER:replica}
+    password: ${DB_PASSWORD:replica}
+  flyway:
+    locations: classpath:db/gl
+  mvc:
+    problemdetails:
+      enabled: true
+accounting:
+  url: ${ACCOUNTING_URL:http://localhost:8082}

@@ -1,0 +1,12 @@
+# Local Postgres for the three services (one database each). Services run with mvn spring-boot:run.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: replica
+      POSTGRES_PASSWORD: replica
+      POSTGRES_DB: accounting
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./docker/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
