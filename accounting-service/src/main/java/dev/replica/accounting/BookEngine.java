@@ -41,6 +41,8 @@ public class BookEngine {
 
     static final String REVERSED = "REVERSED";
     static final String REBOOKED = "REBOOKED";
+    private static final String TEMP_BOOKED = "TEMP_BOOKED";
+    private static final String BOOKED = "BOOKED";
     private static final String CLIENT_ROLE = "CLIENT_ACC";
     private static final String CLIENT_POS_TYPE = "CLIENT_CASH";
     private static final String NET_ROLE = "NET_POSITION";
@@ -53,8 +55,12 @@ public class BookEngine {
     /** Roles whose positions hold securities, and the position type each opens. */
     private static final Map<String, String> SECURITY_ROLES = Map.of(
             CLIENT_DEPOT_ROLE, "CLIENT_SECURITIES",
-            "CUSTODIAN_DEPOT", "CUSTODY_SECURITIES");
-    /** NUMERIC(19, 2) holds at most 17 integer digits. */
+            "CUSTODIAN_DEPOT", "CUSTODY_SECURITIES",
+            "CLEARING_HOUSE", "CLEARING_CONTRACTS");
+    /** Quantities (fund units, contracts, nominal) take up to 4 decimals; every cash book kind takes 2. */
+    private static final String QUANTITY_KIND = "QUANTITY";
+    private static final String ACCRUED_INTEREST_KIND = "ACCRUED_INTEREST";
+    /** NUMERIC(21, 4) holds at most 17 integer digits. */
     private static final BigDecimal MAX_AMOUNT = new BigDecimal("1E17");
     /** Earliest accepted booking date; also keeps dates inside what Postgres DATE and pgjdbc round-trip exactly. */
     private static final LocalDate MIN_BOOKING_DATE = LocalDate.of(2000, 1, 1);
@@ -190,6 +196,10 @@ public class BookEngine {
             if (!claimBatch(req.refId(), pko, req.eventStatus(), generation)) {
                 continue;
             }
+            // Only what is actually booked meets today's master data; a replay of a booked event stays a no-op.
+            if (posted.isEmpty()) {
+                assertTradesInstrument(req);
+            }
             List<Line> lines = expand(req, pko);
             posted.put(pko, append(req.refId(), pko, req.eventStatus(), generation, bookingDate, lines));
         }
@@ -271,23 +281,62 @@ public class BookEngine {
         return lines;
     }
 
-    private void assertSameAsRecorded(BookingRequest req, int generation) {
-        List<Long> recorded = jdbc.queryForList(
-                "SELECT event_id FROM booking_event WHERE ref_id = ? AND event_status = ? AND generation = ?",
-                Long.class, req.refId(), req.eventStatus(), generation);
-        if (recorded.isEmpty()) {
+    /** A business type listed in biz_type_instrument trades a security from the master, of one of its listed types. */
+    private void assertTradesInstrument(BookingRequest req) {
+        List<String> allowed = jdbc.queryForList(
+                "SELECT instrument_type FROM biz_type_instrument WHERE biz_type = ?", String.class, req.bizType());
+        if (allowed.isEmpty()) {
             return;
         }
-        BookingRequest earlier = recordedRequest(recorded.get(0), req.bookingDate());
+        if (isBlank(req.assetId())) {
+            throw rejected("%s requires an assetId".formatted(req.bizType()));
+        }
+        String type = jdbc.queryForList("SELECT instrument_type FROM security WHERE asset_id = ?", String.class, req.assetId())
+                .stream().findFirst()
+                .orElseThrow(() -> rejected("assetId %s is not in the security master".formatted(req.assetId())));
+        if (!allowed.contains(type)) {
+            throw rejected("%s does not trade %s (%s)".formatted(req.bizType(), type, req.assetId()));
+        }
+        if (req.amounts().containsKey(ACCRUED_INTEREST_KIND) && !"BOND".equals(type)) {
+            throw rejected("%s applies to bonds only, not %s".formatted(ACCRUED_INTEREST_KIND, type));
+        }
+        BigDecimal quantity = req.amounts().get(QUANTITY_KIND);
+        if (("FUTURE".equals(type) || "OPTION".equals(type)) && quantity != null && quantity.stripTrailingZeros().scale() > 0) {
+            throw rejected("%s contracts must be whole, not %s".formatted(type, quantity.toPlainString()));
+        }
+    }
+
+    /**
+     * An order is one business type; a replay asks for what was booked; and a settlement settles exactly what its
+     * trade date booked. Otherwise every batch still balances, but the suspense the trade date left is not cleared.
+     */
+    private void assertSameAsRecorded(BookingRequest req, int generation) {
+        List<Map<String, Object>> recorded = jdbc.queryForList(
+                "SELECT event_id, event_status FROM booking_event WHERE ref_id = ? AND generation = ? ORDER BY event_id",
+                req.refId(), generation);
+        for (Map<String, Object> event : recorded) {
+            String status = (String) event.get("event_status");
+            BookingRequest earlier = recordedRequest(((Number) event.get("event_id")).longValue(), req.bookingDate());
+            if (!earlier.bizType().equals(req.bizType())) {
+                throw rejected("Order %s is a %s, not a %s".formatted(req.refId(), earlier.bizType(), req.bizType()));
+            }
+            if (status.equals(req.eventStatus()) && !sameRequest(earlier, req)) {
+                throw rejected("Order %s %s was already booked with a different request".formatted(req.refId(), req.eventStatus()));
+            }
+            if (TEMP_BOOKED.equals(status) && BOOKED.equals(req.eventStatus()) && !sameRequest(earlier, req)) {
+                throw rejected("Order %s must settle what its %s booked".formatted(req.refId(), TEMP_BOOKED));
+            }
+        }
+    }
+
+    private static boolean sameRequest(BookingRequest earlier, BookingRequest req) {
         boolean sameAmounts = earlier.amounts().keySet().equals(req.amounts().keySet())
                 && earlier.amounts().entrySet().stream()
                         .allMatch(e -> e.getValue().compareTo(req.amounts().get(e.getKey())) == 0);
-        if (!sameAmounts || !earlier.bizType().equals(req.bizType())
-                || !earlier.clientAccountId().equals(req.clientAccountId())
-                || !Objects.equals(earlier.depotId(), req.depotId())
-                || !Objects.equals(earlier.assetId(), req.assetId())) {
-            throw rejected("Order %s %s was already booked with a different request".formatted(req.refId(), req.eventStatus()));
-        }
+        return sameAmounts && earlier.bizType().equals(req.bizType())
+                && earlier.clientAccountId().equals(req.clientAccountId())
+                && Objects.equals(earlier.depotId(), req.depotId())
+                && Objects.equals(earlier.assetId(), req.assetId());
     }
 
     /** Keeps what the event asked for, once per generation, so a rebook can post it again. */
@@ -492,9 +541,10 @@ public class BookEngine {
             throw rejected("amounts is required");
         }
         req.amounts().forEach((kind, amount) -> {
-            if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2
+            int decimals = QUANTITY_KIND.equals(kind) ? 4 : 2;
+            if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > decimals
                     || amount.compareTo(MAX_AMOUNT) >= 0) {
-                throw rejected("Amount for %s must be positive, below 1E17, with at most 2 decimals".formatted(kind));
+                throw rejected("Amount for %s must be positive, below 1E17, with at most %d decimals".formatted(kind, decimals));
             }
         });
     }

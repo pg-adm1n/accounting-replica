@@ -94,7 +94,7 @@ class BalanceEngine {
         // Debits equal credits on the balance sheet, and separately in the off-balance section.
         boolean balanced = assets.compareTo(liabilitiesAndPnl) == 0 && offBalanceNet.signum() == 0 && c.unmapped().isEmpty();
         return new Report(balstruId, c.structure().name(), c.structure().pkoCode(), c.structure().basis(), asOf,
-                accounts, assets, liabilitiesAndPnl, c.unmapped(), balanced);
+                accounts, scaled(assets), scaled(liabilitiesAndPnl), c.unmapped(), balanced);
     }
 
     /** The positions behind one account; for an OWNER node, the positions behind every leaf below it. */
@@ -164,7 +164,7 @@ class BalanceEngine {
                 continue;
             }
             contributions.add(new Contribution(leaf.balaccId(), p.posId(), p.accountId(), p.posType(), p.asset(),
-                    rule.get().side(), balance.setScale(2), presented(leaf, balance)));
+                    rule.get().side(), scaled(balance), presented(leaf, balance)));
         }
 
         Map<String, BigDecimal> raw = new HashMap<>();
@@ -173,7 +173,7 @@ class BalanceEngine {
                 raw.put(n.balaccId(), contributions.stream()
                         .filter(con -> con.leafId().equals(n.balaccId()))
                         .map(Contribution::balance)
-                        .reduce(BigDecimal.ZERO, BigDecimal::add).setScale(2));
+                        .reduce(BigDecimal.ZERO, BigDecimal::add));
             }
         }
         for (Node n : nodes) {
@@ -203,7 +203,12 @@ class BalanceEngine {
 
     /** Debit-side accounts show the raw debit-positive balance; credit-side accounts show it negated. */
     private static BigDecimal presented(Node node, BigDecimal raw) {
-        return ("D".equals(node.credDeb()) ? raw : raw.negate()).setScale(2);
+        return scaled("D".equals(node.credDeb()) ? raw : raw.negate());
+    }
+
+    /** Cash keeps 2 decimals; a quantity keeps the up to 4 it was booked with (fund units). */
+    private static BigDecimal scaled(BigDecimal amount) {
+        return amount.setScale(Math.max(2, amount.stripTrailingZeros().scale()));
     }
 
     private static boolean matchesSide(String side, BigDecimal balance) {
@@ -222,8 +227,7 @@ class BalanceEngine {
         BigDecimal total = nodes.stream()
                 .filter(child -> node.balaccId().equals(child.parentId()))
                 .map(child -> rollup(child, nodes, amounts))
-                .reduce(BigDecimal.ZERO, BigDecimal::add)
-                .setScale(2);
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
         amounts.put(node.balaccId(), total);
         return total;
     }

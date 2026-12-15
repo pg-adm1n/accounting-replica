@@ -1,5 +1,5 @@
 -- Consolidated DDL: the final schema of both databases after every Flyway migration
--- (accounting V1–V5, gl V1–V3). Reference only, schema without seed data.
+-- (accounting V1–V6, gl V1–V4). Reference only, schema without seed data.
 -- The services still build their databases from the migrations under
 -- */src/main/resources/db/; when a migration changes the schema, update this file too.
 -- Run with psql against a server that has the two databases: psql -f db/schema.sql
@@ -16,16 +16,16 @@ CREATE TABLE pko (
 );
 
 -- One position per (account, asset, PKO). Balances are debit-positive.
--- asset is a currency (CASH, only USD) or a security id (SECURITY, in quantities).
+-- asset is a currency (CASH, only USD, 2 decimals) or a security id (SECURITY, in quantities, up to 4 decimals).
 CREATE TABLE position (
     pos_id              TEXT PRIMARY KEY,
     account_id          TEXT NOT NULL,
     pko_code            TEXT NOT NULL,
     pos_type            TEXT NOT NULL,          -- BANK_CASH | CLIENT_CASH | SETTLEMENT_SUSPENSE | FEE_INCOME | NET
-                                                -- | CLIENT_SECURITIES | CUSTODY_SECURITIES
+                                                -- | CLIENT_SECURITIES | CUSTODY_SECURITIES | CLEARING_CONTRACTS
     asset               TEXT NOT NULL DEFAULT 'USD',
-    contractual_balance NUMERIC(19, 2) NOT NULL DEFAULT 0,   -- trade-date basis
-    actual_balance      NUMERIC(19, 2) NOT NULL DEFAULT 0,   -- settlement-date basis
+    contractual_balance NUMERIC(21, 4) NOT NULL DEFAULT 0,   -- trade-date basis
+    actual_balance      NUMERIC(21, 4) NOT NULL DEFAULT 0,   -- settlement-date basis
     version             BIGINT NOT NULL DEFAULT 0,
     asset_kind          TEXT NOT NULL DEFAULT 'CASH' CHECK (asset_kind IN ('CASH', 'SECURITY')),
     UNIQUE (pos_id, pko_code),
@@ -105,8 +105,8 @@ CREATE TABLE booking_tx (
     pos_id            TEXT NOT NULL,
     book_kind         TEXT NOT NULL,            -- incl. TOTAL (client total moved off the net position)
     booking_date      DATE NOT NULL,
-    contractual_delta NUMERIC(19, 2) NOT NULL,
-    actual_delta      NUMERIC(19, 2) NOT NULL,
+    contractual_delta NUMERIC(21, 4) NOT NULL,
+    actual_delta      NUMERIC(21, 4) NOT NULL,
     storno_of         BIGINT UNIQUE REFERENCES booking_tx (tx_id),
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     generation        INT NOT NULL DEFAULT 0,
@@ -144,8 +144,26 @@ CREATE TABLE booking_event (
 CREATE TABLE booking_event_amount (
     event_id  BIGINT NOT NULL REFERENCES booking_event (event_id),
     book_kind TEXT NOT NULL,
-    amount    NUMERIC(19, 2) NOT NULL,
+    amount    NUMERIC(21, 4) NOT NULL,
     PRIMARY KEY (event_id, book_kind)
+);
+
+-- Security master. Derivatives carry their contract terms; cash instruments have none.
+CREATE TABLE security (
+    asset_id            TEXT PRIMARY KEY CHECK (asset_id ~ '^[A-Z0-9][A-Z0-9_.-]*$' AND asset_id <> 'USD'),
+    name                TEXT NOT NULL,
+    instrument_type     TEXT NOT NULL CHECK (instrument_type IN ('EQUITY', 'BOND', 'FUND', 'FUTURE', 'OPTION')),
+    contract_multiplier NUMERIC(19, 4) CHECK (contract_multiplier > 0),
+    expiry_date         DATE,
+    CONSTRAINT security_derivative_terms CHECK (
+        (instrument_type IN ('FUTURE', 'OPTION')) = (contract_multiplier IS NOT NULL AND expiry_date IS NOT NULL))
+);
+
+-- Which instrument types each business type trades. A business type listed here needs an assetId from the master.
+CREATE TABLE biz_type_instrument (
+    biz_type        TEXT NOT NULL,
+    instrument_type TEXT NOT NULL CHECK (instrument_type IN ('EQUITY', 'BOND', 'FUND', 'FUTURE', 'OPTION')),
+    PRIMARY KEY (biz_type, instrument_type)
 );
 
 -- =====================================================================================

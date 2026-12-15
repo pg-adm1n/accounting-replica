@@ -43,9 +43,9 @@ class EndToEndTest {
     private static final LocalDate SETTLEMENT_DAY = LocalDate.now().minusDays(1);
 
     private static final String[] IFRS_ACCOUNTS =
-            {"1000", "1010", "1020", "2000", "2010", "2020", "4000", "4010", "4020", "9000", "9010", "9020"};
+            {"1000", "1010", "1020", "2000", "2010", "2020", "4000", "4010", "4020", "9000", "9010", "9020", "9030"};
     private static final String[] LGAAP_ACCOUNTS =
-            {"A000", "A100", "A200", "L000", "L100", "P000", "P100", "P200", "O000", "O100", "O200"};
+            {"A000", "A100", "A200", "L000", "L100", "P000", "P100", "P200", "O000", "O100", "O200", "O300"};
     private static final Map<String, String> IFRS_EMPTY = ifrs();
     private static final Map<String, String> IFRS_AFTER_DEPOSIT = ifrs(
             "1000", "10000.00", "1010", "10000.00", "2000", "10000.00", "2010", "10000.00");
@@ -216,7 +216,7 @@ class EndToEndTest {
 
         // A securities leg needs a depot and a security, and never lands on a cash account.
         assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", null, ISIN, null), "depotId and assetId are required");
-        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "DEP_CLIENT_C", "USD", null), "is not a security id");
+        assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "DEP_CLIENT_C", "USD", null), "is not in the security master");
         assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "ACC_CLIENT_C", ISIN, null), "is not a client depot");
         assertRejected(bookSecurities("SEC-2", "TEMP_BOOKED", "DEP/CLIENT_C", ISIN, null), "is not a client depot");
         // Both legs are required: cash without securities (or the reverse) would give value away.
@@ -226,7 +226,7 @@ class EndToEndTest {
                 "requires book kind(s) [QUANTITY]");
         // Settlement must hit the depot and security of its trade date (checked on an order not yet settled).
         assertBooked(bookSecurities("SEC-4", "TEMP_BOOKED", "DEP_CLIENT_C", ISIN, deposit));
-        assertRejected(bookSecurities("SEC-4", "BOOKED", "DEP_CLIENT_C", "XS0000000002", deposit), "booked CLIENT_SECURITIES");
+        assertRejected(bookSecurities("SEC-4", "BOOKED", "DEP_CLIENT_C", "XS0000000002", deposit), "must settle what its TEMP_BOOKED booked");
         assertBooked(post(url(accounting) + "/bookings", """
                 {"refId": "SEC-4", "bizType": "SEC_BUY", "eventStatus": "REVERSED", "clientAccountId": "ACC_CLIENT_C",
                  "amounts": {}, "bookingDate": "%s"}""".formatted(deposit)));
@@ -352,7 +352,7 @@ class EndToEndTest {
         JsonNode sides = getJson(url(gl) + "/gl/TEST_SIDES?asOf=" + day);
         Map<String, String> amounts = new TreeMap<>();
         for (JsonNode account : sides.get("accounts")) {
-            amounts.put(account.get("balaccId").asString(), account.get("amount").decimalValue().setScale(2).toPlainString());
+            amounts.put(account.get("balaccId").asString(), plain(account.get("amount")));
         }
         assertThat(amounts).containsEntry("EXP", "10000.00").containsEntry("INC", "25.00").containsEntry("P", "-9975.00")
                 .containsEntry("O", "0.00");
@@ -448,6 +448,91 @@ class EndToEndTest {
         assertRejected(post(url(accounting) + "/bookings/R-NONE/rebook", ""), "Nothing to rebook");
     }
 
+    /**
+     * Instrument types on their own days (booked 16 days ago, all reversed 15 days ago): a bond with accrued
+     * interest, fund units to 4 decimals, a sell, a future with variation margin, and an option bought and exercised.
+     */
+    @Test
+    void instrumentTypesBondFundSellFuturesOptions() throws Exception {
+        LocalDate day = LocalDate.now().minusDays(16);
+        String bond = "XS0000000002";
+        String fund = "LU0000000003";
+        String future = "FUT_IDX_2703";
+        String option = "OPT_IDX_2703_C100";
+        assertBooked(bookDirect("I-DEP", "DEPOSIT", "BOOKED", "ACC_CLIENT_C", "{\"PRINCIPAL\": 100000.00}", day));
+        String bondBuy = "{\"PRINCIPAL\": 9850.00, \"ACCRUED_INTEREST\": 120.00, \"QUANTITY\": 10000}";
+        assertBooked(bookInstrument("I-BOND", "SEC_BUY", "TEMP_BOOKED", bondBuy, bond, day));
+        assertBooked(bookInstrument("I-BOND", "SEC_BUY", "BOOKED", bondBuy, bond, day));
+        String fundBuy = "{\"PRINCIPAL\": 1234.56, \"QUANTITY\": 12.3456}";
+        assertBooked(bookInstrument("I-FUND-B", "SEC_BUY", "TEMP_BOOKED", fundBuy, fund, day));
+        assertBooked(bookInstrument("I-FUND-B", "SEC_BUY", "BOOKED", fundBuy, fund, day));
+        String fundSell = "{\"PRINCIPAL\": 230.00, \"FEE\": 1.50, \"QUANTITY\": 2.3}";
+        assertBooked(bookInstrument("I-FUND-S", "SEC_SELL", "TEMP_BOOKED", fundSell, fund, day));
+        assertBooked(bookInstrument("I-FUND-S", "SEC_SELL", "BOOKED", fundSell, fund, day));
+        assertBooked(bookInstrument("I-FUT", "FUT_BUY", "BOOKED", "{\"QUANTITY\": 3, \"FEE\": 6.00}", future, day));
+        assertBooked(bookInstrument("I-VM-1", "VAR_MARGIN_IN", "BOOKED", "{\"VARIATION_MARGIN\": 1500.00}", future, day));
+        assertBooked(bookInstrument("I-VM-2", "VAR_MARGIN_OUT", "BOOKED", "{\"VARIATION_MARGIN\": 400.00}", future, day));
+        assertBooked(bookInstrument("I-OPT-B", "OPT_BUY", "BOOKED", "{\"QUANTITY\": 2, \"PREMIUM\": 800.00}", option, day));
+        assertBooked(bookInstrument("I-OPT-X", "OPT_EXERCISE", "BOOKED", "{\"QUANTITY\": 1, \"PRINCIPAL\": 300.00}", option, day));
+
+        // Client cash: -100000 + 9970 + 1234.56 - 228.50 + 6 - 1500 + 400 + 800 - 300, on both bases once settled.
+        String depot = "/DEP_CLIENT_C/";
+        for (String pko : new String[] {"IFRS_PKO", "LOCAL_GAAP_PKO"}) {
+            assertThat(positions(pko, day))
+                    .containsEntry(pko + depot + bond, "-10000.00/-10000.00")
+                    .containsEntry(pko + depot + fund, "-10.0456/-10.0456")
+                    .containsEntry(pko + "/DEP_CUSTODIAN/" + fund, "10.0456/10.0456")
+                    .containsEntry(pko + depot + future, "-3.00/-3.00")
+                    .containsEntry(pko + "/DEP_CCP/" + future, "3.00/3.00")
+                    .containsEntry(pko + depot + option, "-1.00/-1.00")
+                    .containsEntry(pko + "/DEP_CCP/" + option, "1.00/1.00");
+        }
+        assertThat(positions("IFRS_PKO", day)).containsEntry("POS_IFRS_CLI_C", "-89617.94/-89617.94")
+                .containsEntry("POS_IFRS_SUSP", "0.00/0.00")
+                .containsEntry("POS_IFRS_NET", "0.00/0.00");
+        assertThat(positions("LOCAL_GAAP_PKO", day)).containsEntry("POS_LGAAP_CLI_C", "-89617.94/-89617.94");
+        // Off balance: bank custody (bond + fund) and clearing-house contracts against everything the client holds.
+        for (String[] chart : new String[][] {{"IFRS_BS_PNL", "9010", "9020", "9030"}, {"LGAAP_BS_PNL", "O100", "O200", "O300"}}) {
+            JsonNode report = getJson(url(gl) + "/gl/" + chart[0] + "?asOf=" + day);
+            Map<String, String> amounts = new TreeMap<>();
+            report.get("accounts").forEach(a -> amounts.put(a.get("balaccId").asString(), plain(a.get("amount"))));
+            assertThat(amounts).containsEntry(chart[1], "10010.0456").containsEntry(chart[2], "10014.0456")
+                    .containsEntry(chart[3], "4.00");
+            assertThat(report.get("balanced").asBoolean()).as(chart[0] + " trial balance").isTrue();
+        }
+
+        // Rejected before anything is claimed.
+        assertRejected(bookInstrument("I-X", "SEC_BUY", "TEMP_BOOKED", bondBuy, ISIN, day), "ACCRUED_INTEREST applies to bonds only, not EQUITY");
+        assertRejected(bookInstrument("I-X", "SEC_BUY", "TEMP_BOOKED", "{\"PRINCIPAL\": 1.00, \"QUANTITY\": 1.23456}", fund, day),
+                "QUANTITY must be positive, below 1E17, with at most 4 decimals");
+        assertRejected(bookInstrument("I-X", "SEC_BUY", "TEMP_BOOKED", "{\"PRINCIPAL\": 1.234, \"QUANTITY\": 1}", fund, day),
+                "PRINCIPAL must be positive, below 1E17, with at most 2 decimals");
+        assertRejected(bookInstrument("I-X", "SEC_BUY", "TEMP_BOOKED", fundBuy, "XS9999999999", day), "not in the security master");
+        assertRejected(bookInstrument("I-X", "SEC_BUY", "TEMP_BOOKED", fundBuy, future, day), "SEC_BUY does not trade FUTURE");
+        assertRejected(bookInstrument("I-X", "VAR_MARGIN_IN", "BOOKED", "{\"VARIATION_MARGIN\": 1.00}", ISIN, day), "does not trade EQUITY");
+        assertRejected(bookInstrument("I-X", "FUT_BUY", "BOOKED", "{\"QUANTITY\": 1}", null, day), "FUT_BUY requires an assetId");
+        assertRejected(bookInstrument("I-X", "OPT_BUY", "BOOKED", "{\"QUANTITY\": 1}", option, day), "requires book kind(s) [PREMIUM]");
+        assertRejected(bookInstrument("I-X", "FUT_BUY", "BOOKED", "{\"QUANTITY\": 1.5}", future, day), "FUTURE contracts must be whole");
+        // An order is one business type, and its settlement settles what its trade date booked.
+        assertRejected(bookInstrument("I-FUND-S", "SEC_BUY", "BOOKED", fundSell, fund, day), "is a SEC_SELL, not a SEC_BUY");
+        assertBooked(bookInstrument("I-Y", "SEC_BUY", "TEMP_BOOKED", bondBuy, bond, day));
+        assertRejected(bookInstrument("I-Y", "SEC_BUY", "BOOKED", "{\"PRINCIPAL\": 9850.00, \"QUANTITY\": 10000}", bond, day),
+                "must settle what its TEMP_BOOKED booked");
+        assertBooked(bookDirect("I-Y", "SEC_BUY", "REVERSED", "ACC_CLIENT_C", "{}", day));
+        assertThat(accountingRows("SELECT count(*) FROM booking_batch WHERE ref_id = 'I-X'")).isZero();
+
+        // Leave nothing behind for the other scenarios.
+        LocalDate next = day.plusDays(1);
+        Map<String, String> orders = new TreeMap<>(Map.of("I-DEP", "DEPOSIT", "I-BOND", "SEC_BUY", "I-FUND-B", "SEC_BUY",
+                "I-FUND-S", "SEC_SELL", "I-FUT", "FUT_BUY", "I-VM-1", "VAR_MARGIN_IN", "I-VM-2", "VAR_MARGIN_OUT",
+                "I-OPT-B", "OPT_BUY", "I-OPT-X", "OPT_EXERCISE"));
+        for (Map.Entry<String, String> order : orders.entrySet()) {
+            assertBooked(bookDirect(order.getKey(), order.getValue(), "REVERSED", "ACC_CLIENT_C", "{}", next));
+        }
+        assertGl("IFRS_BS_PNL", next, IFRS_EMPTY);
+        assertGl("LGAAP_BS_PNL", next, LGAAP_EMPTY);
+    }
+
     private static Map<String, String> ifrs(String... nonZero) {
         return chart(IFRS_ACCOUNTS, nonZero);
     }
@@ -514,14 +599,27 @@ class EndToEndTest {
                         depotId == null ? "null" : '"' + depotId + '"', assetId));
     }
 
+    private static HttpResponse<String> bookInstrument(String refId, String bizType, String eventStatus, String amounts,
+                                                      String assetId, LocalDate bookingDate) throws Exception {
+        return post(url(accounting) + "/bookings", """
+                {"refId": "%s", "bizType": "%s", "eventStatus": "%s", "clientAccountId": "ACC_CLIENT_C",
+                 "amounts": %s, "bookingDate": "%s", "depotId": "DEP_CLIENT_C", "assetId": %s}"""
+                .formatted(refId, bizType, eventStatus, amounts, bookingDate, assetId == null ? "null" : '"' + assetId + '"'));
+    }
+
     /** posId -> "contractual/actual" as of the end of {@code asOf}. */
     private static Map<String, String> positions(String pko, LocalDate asOf) throws Exception {
         Map<String, String> byPos = new TreeMap<>();
         for (JsonNode p : getJson(url(accounting) + "/positions?pko=" + pko + "&asOf=" + asOf)) {
-            byPos.put(p.get("posId").asString(), p.get("contractualBalance").decimalValue().setScale(2).toPlainString()
-                    + "/" + p.get("actualBalance").decimalValue().setScale(2).toPlainString());
+            byPos.put(p.get("posId").asString(), plain(p.get("contractualBalance")) + "/" + plain(p.get("actualBalance")));
         }
         return byPos;
+    }
+
+    /** At least 2 decimals, more only where a quantity has them (fund units). */
+    private static String plain(JsonNode amount) {
+        BigDecimal value = amount.decimalValue();
+        return value.setScale(Math.max(2, value.stripTrailingZeros().scale())).toPlainString();
     }
 
     private static JsonNode getJson(String uri) throws Exception {
@@ -570,7 +668,7 @@ class EndToEndTest {
         JsonNode report = getJson(url(gl) + "/gl/" + balstruId + (asOf == null ? "" : "?asOf=" + asOf));
         Map<String, String> actual = new TreeMap<>();
         for (JsonNode account : report.get("accounts")) {
-            actual.put(account.get("balaccId").asString(), account.get("amount").decimalValue().setScale(2).toPlainString());
+            actual.put(account.get("balaccId").asString(), plain(account.get("amount")));
         }
         assertThat(actual).as(balstruId + " as of " + asOf).isEqualTo(new TreeMap<>(expected));
         assertThat(report.get("balanced").asBoolean()).as(balstruId + " trial balance").isTrue();

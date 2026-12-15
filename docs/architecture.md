@@ -49,7 +49,7 @@ sequenceDiagram
 
     U->>C: POST /bookings (refId, bizType, eventStatus, amounts ...)
     C->>B: book(req)
-    B->>B: 校验必填字段、金额（正数、2 位小数、上限）
+    B->>B: 校验必填字段、金额（正数、现金 2 位 / 数量 4 位小数、上限）
     B->>DB: pg_advisory_xact_lock(refId)，同一订单串行
     B->>B: 取业务时区今天，校验 bookingDate 范围
     alt eventStatus = REVERSED
