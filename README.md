@@ -6,6 +6,7 @@
 
 **当前定位为记账原型。** IFRS 与 Local GAAP 是演示配置，PKO 与准则的对应关系由项目自行设定。`balanced=true` 仅表示根科目汇总相等且未发现未映射头寸，不能单独证明交割完成或报表可发布。
 
+- [Position 头寸管理与跨模块集成需求](docs/position-booking-keeping-requirements.md)
 - [Position Booking 与 Keeping 任务、接口及验收样例](TASKS_POSITION_BOOKING_KEEPING.md)
 - [历史评审及 7 个实测反例](docs/accounting-gl-review.md)
 - [七人研发路线图、ACPC 记账设计与上下游联调验收](docs/accounting-gl-roadmap.md) · [查看分工图](docs/accounting-gl-roadmap.png)
