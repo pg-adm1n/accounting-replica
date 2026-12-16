@@ -41,6 +41,7 @@ class OrderLedger {
 
     /** A null key means a verified retry. */
     String register(BookingRequest r, LocalDate date) {
+        if ("REBOOKED".equals(r.eventStatus())) throw rejected("REBOOKED reserved for rebooks");
         if (!java.util.Set.of("BOOKED", "TEMP_BOOKED", "REVERSED").contains(r.eventStatus())) {
             throw rejected("Unknown booking status");
         }
@@ -115,6 +116,8 @@ class OrderLedger {
         if (terms != null && terms.reversed() && !reverse) {
             throw rejected("Order already reversed");
         }
+        if (terms != null && !terms.type().equals(r.bizType()))
+            throw rejected("Order mismatch: is a " + terms.type() + ", not a " + r.bizType());
         if (db.queryForObject(
                 "SELECT EXISTS(SELECT FROM booking_event WHERE event_key=?)", Boolean.class, key)) {
             return replay(key, digest);
@@ -126,6 +129,41 @@ class OrderLedger {
                 && (!terms.type().equals(r.bizType())
                         || !terms.account().equals(r.clientAccountId()))) {
             throw rejected("Order business type or client mismatch");
+        }
+        if (terms != null
+                && r.eventId() == null
+                && db.queryForObject(
+                        """
+                        SELECT EXISTS(SELECT FROM booking_event WHERE ref_id=? AND event_status=? AND source='V6'
+                          AND event_key LIKE 'v6/%')
+                        """,
+                        Boolean.class, r.refId(), r.eventStatus())) {
+            Map<String, BigDecimal> recorded = new TreeMap<>();
+            db.query(
+                    """
+                    SELECT book_kind,amount FROM booking_event JOIN event_component USING(event_key)
+                    WHERE ref_id=? AND event_status=? AND event_key LIKE 'v6/%'
+                    """,
+                    rs -> {
+                        recorded.put(rs.getString(1), rs.getBigDecimal(2));
+                    },
+                    r.refId(),
+                    r.eventStatus());
+            if (recorded.keySet().equals(r.amounts().keySet())
+                    && recorded.entrySet().stream()
+                            .allMatch(e -> e.getValue().compareTo(r.amounts().get(e.getKey())) == 0)
+                    && Objects.equals(terms.asset(), r.assetId())
+                    && Objects.equals(terms.depot(), r.depotId())
+                    && "USD".equals(r.cash())
+                    && r.counterCurrency() == null
+                    && !r.isPartialSettlement()
+                    && r.feeSchedule() == null
+                    && r.valueDate() == null
+                    && r.tradeDate() == null
+                    && r.settlementDate() == null
+                    && r.dueDate() == null
+                    && r.eventVersion() == null) return null;
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Different legacy request");
         }
         LocalDate due = terms == null ? r.dueDate() : terms.due();
         if (terms != null && r.dueDate() != null && !r.dueDate().equals(due)) {
@@ -159,7 +197,9 @@ class OrderLedger {
                 if (terms == null) throw rejected("Missing TEMP_BOOKED before settlement");
                 if (!Objects.equals(terms.asset(), r.assetId())
                         || !Objects.equals(terms.depot(), r.depotId())) {
-                    throw rejected("Order booked CUSTODY_SECURITIES on another depot or security");
+                    throw rejected(
+                            "Order booked CUSTODY_SECURITIES on another depot or security and must"
+                                + " settle what its TEMP_BOOKED booked");
                 }
                 if (!terms.currency().equals(r.cash())) throw rejected("Currency mismatch");
                 settle(r);
@@ -171,7 +211,8 @@ class OrderLedger {
                     throw rejected("FX requires two different currencies");
                 }
             } else if (r.counterCurrency() != null) throw rejected("Unexpected counterCurrency");
-            if (!r.bizType().startsWith("SEC_") && (r.assetId() != null || r.depotId() != null)) {
+            if (!r.bizType().matches("SEC_.*|FUT_.*|OPT_.*|VAR_MARGIN_.*")
+                    && (r.assetId() != null || r.depotId() != null)) {
                 throw rejected("Unexpected security terms");
             }
         }
@@ -244,33 +285,38 @@ class OrderLedger {
                                         kind,
                                         value));
         if (terms == null) {
-            db.update(
-                    """
-                    INSERT INTO order_rule
-                    SELECT ?,r.pko_code,r.event_status,r.rule_id,r.book_kind,r.target_role,a.account_id,
-                           r.side,r.affects_contractual,r.affects_actual
-                    FROM pko_routing route JOIN active_booking_rule r USING(biz_type,pko_code,event_status)
-                    LEFT JOIN system_account a ON a.role=r.target_role
-                    WHERE r.biz_type=?
-                    """,
-                    r.refId(),
-                    r.bizType());
+            snapshotRules(r, 0);
             db.update(
                     "INSERT INTO order_required SELECT ?,book_kind FROM required_book_kind WHERE"
-                        + " biz_type=?",
+                            + " biz_type=?",
                     r.refId(),
                     r.bizType());
-            if (db.queryForObject(
-                    """
-                    SELECT EXISTS(SELECT FROM pko_routing pr WHERE pr.biz_type=? AND NOT EXISTS(
-                                          SELECT FROM order_rule r WHERE r.ref_id=? AND r.pko_code=pr.pko_code
-                                            AND r.event_status=pr.event_status))
-                    """,
-                    Boolean.class,
-                    r.bizType(),
-                    r.refId())) throw rejected("Incomplete PKO routing");
         }
         return key;
+    }
+
+    void snapshotRules(BookingRequest r, int generation) {
+        db.update(
+                """
+                INSERT INTO order_rule
+                SELECT ?,r.pko_code,r.event_status,r.rule_id,r.book_kind,r.target_role,a.account_id,
+                       r.side,r.affects_contractual,r.affects_actual,?
+                FROM pko_routing route JOIN active_booking_rule r USING(biz_type,pko_code,event_status)
+                LEFT JOIN system_account a ON a.role=r.target_role
+                WHERE r.biz_type=?
+                """,
+                r.refId(),
+                generation,
+                r.bizType());
+        if (db.queryForObject(
+                """
+                SELECT EXISTS(SELECT FROM pko_routing pr WHERE pr.biz_type=? AND NOT EXISTS(
+                                      SELECT FROM current_order_rule r WHERE r.ref_id=? AND r.pko_code=pr.pko_code
+                                        AND r.event_status=pr.event_status))
+                """,
+                Boolean.class,
+                r.bizType(),
+                r.refId())) throw rejected("Incomplete PKO routing");
     }
 
     private String replay(String key, String digest) {
@@ -305,7 +351,9 @@ class OrderLedger {
                 && (!r.isPartialSettlement()
                         || remaining.get("PRINCIPAL").signum() == 0
                         || remaining.getOrDefault("QUANTITY", BigDecimal.ONE).signum() == 0)) {
-            throw rejected("Full settlement must match every outstanding component");
+            throw rejected(
+                    "Full settlement must match every outstanding component and must settle what"
+                        + " its TEMP_BOOKED booked");
         }
     }
 

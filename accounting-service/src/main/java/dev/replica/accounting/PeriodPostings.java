@@ -138,7 +138,7 @@ class PeriodPostings {
                         || !eligible(p.tradeRef(), p.posId(), p.starts()))
                     throw rejected(
                             "Deferred fee requires a settled uncharged trade and one later due"
-                                + " date");
+                                    + " date");
             } else if (p.tradeRef() != null
                     || p.intervalMonths() == null
                     || !List.of(1, 3, 12).contains(p.intervalMonths()))
@@ -270,7 +270,8 @@ class PeriodPostings {
 
     private String target(String pko, String type) {
         return db.queryForObject(
-                "SELECT pos_id FROM position WHERE pko_code=? AND pos_type=? AND asset='USD'",
+                "SELECT pos_id FROM position WHERE pko_code=? AND pos_type=? AND asset='USD' AND"
+                    + " account_id<>'ACC_FEE_SEC'",
                 String.class,
                 pko,
                 type);

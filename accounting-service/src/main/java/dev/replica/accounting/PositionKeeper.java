@@ -34,7 +34,7 @@ class PositionKeeper {
             String pko,
             LocalDate date) {
         boolean depot = role.equals("CLIENT_DEPOT");
-        boolean security = depot || role.equals("CUSTODIAN_DEPOT");
+        boolean security = depot || role.equals("CUSTODIAN_DEPOT") || role.equals("CLEARING_HOUSE");
         boolean client = role.equals("CLIENT_ACC");
         String account = client ? r.clientAccountId() : depot ? r.depotId() : systemAccount;
         if (account == null && !depot) throw rejected("Missing system account " + role);
@@ -44,6 +44,9 @@ class PositionKeeper {
                 switch (role) {
                     case "CLIENT_DEPOT" -> "CLIENT_SECURITIES";
                     case "CUSTODIAN_DEPOT" -> "CUSTODY_SECURITIES";
+                    case "CLEARING_HOUSE" -> "CLEARING_CONTRACTS";
+                    case "SEC_FEE_INCOME" -> "FEE_INCOME";
+                    case "NET_POSITION" -> "NET";
                     case "CLIENT_ACC" -> "CLIENT_CASH";
                     default -> role;
                 };
@@ -71,7 +74,13 @@ class PositionKeeper {
                                                                 ? " is not a security id"
                                                                 : " is not a currency")));
         if (r.amounts().get(kind).stripTrailingZeros().scale() > decimals) {
-            throw rejected("Amount exceeds precision of " + asset);
+            throw rejected(
+                    kind
+                            + " must be positive, below 1E17, with at most "
+                            + decimals
+                            + " decimals (precision of "
+                            + asset
+                            + ")");
         }
         var containers =
                 db.queryForList(

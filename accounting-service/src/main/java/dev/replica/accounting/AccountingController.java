@@ -41,12 +41,13 @@ class AccountingController {
             BigDecimal contractualDelta,
             BigDecimal actualDelta,
             Long stornoOf,
-            String eventKey) {}
+            String eventKey,
+            int generation) {}
 
     private static final String LINE_COLUMNS =
             """
             SELECT tx_id, ref_id, pko_code, event_status, pos_id, book_kind, booking_date,
-                   contractual_delta, actual_delta, storno_of, event_key
+                   contractual_delta, actual_delta, storno_of, event_key,generation
             FROM booking_tx""";
 
     private final BookEngine bookEngine;
@@ -65,6 +66,13 @@ class AccountingController {
     @PostMapping("/bookings")
     BookingResult book(@RequestBody BookingRequest request) {
         return bookEngine.book(request);
+    }
+
+    @PostMapping("/bookings/{refId}/rebook")
+    BookingResult regenerate(
+            @org.springframework.web.bind.annotation.PathVariable String refId,
+            @RequestParam(required = false) LocalDate bookingDate) {
+        return bookEngine.rebook(refId, bookingDate);
     }
 
     @PostMapping("/bookings/rebook")
@@ -227,6 +235,7 @@ class AccountingController {
                 rs.getBigDecimal(8),
                 rs.getBigDecimal(9),
                 rs.getObject(10, Long.class),
-                rs.getString(11));
+                rs.getString(11),
+                rs.getInt(12));
     }
 }

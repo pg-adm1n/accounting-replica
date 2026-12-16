@@ -94,7 +94,7 @@ class CostLedger {
                 id)) throw rejected("Client securities position required");
         if (db.queryForObject(
                 """
-                SELECT EXISTS(SELECT FROM booking_tx WHERE pos_id=? AND event_key='' AND booking_date<=?)
+                SELECT EXISTS(SELECT FROM effective_tx WHERE pos_id=? AND effective_key IS NULL AND booking_date<=?)
                 """,
                 Boolean.class,
                 id,
@@ -103,11 +103,11 @@ class CostLedger {
                 db.query(
                         """
                         SELECT t.tx_id,t.ref_id,t.booking_date,e.currency,-t.actual_delta,
-                               sum(CASE WHEN c.book_kind='PRINCIPAL' OR e.biz_type='SEC_BUY' THEN c.amount ELSE -c.amount END)
-                        FROM booking_tx t JOIN booking_event e USING(event_key) JOIN event_component c USING(event_key)
+                               sum(CASE WHEN c.book_kind IN ('PRINCIPAL','ACCRUED_INTEREST') OR e.biz_type='SEC_BUY' THEN c.amount ELSE -c.amount END)
+                        FROM effective_tx t JOIN booking_event e ON t.effective_key=e.event_key JOIN event_component c ON c.event_key=e.event_key
                         WHERE t.pos_id=? AND t.booking_date<=? AND t.event_status='BOOKED' AND c.book_kind<>'QUANTITY'
                           AND NOT EXISTS(SELECT FROM booking_tx s WHERE s.storno_of=t.tx_id AND s.booking_date<=?)
-                        GROUP BY t.tx_id,e.currency ORDER BY t.booking_date,t.tx_id
+                        GROUP BY t.tx_id,t.ref_id,t.booking_date,t.actual_delta,e.currency ORDER BY t.booking_date,t.tx_id
                         """,
                         (rs, i) ->
                                 new Trade(

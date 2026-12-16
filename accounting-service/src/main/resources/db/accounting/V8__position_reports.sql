@@ -40,7 +40,8 @@ CREATE TABLE order_rule (
     side text NOT NULL,
     affects_contractual boolean NOT NULL,
     affects_actual boolean NOT NULL,
-    PRIMARY KEY(ref_id,rule_id)
+    generation int NOT NULL DEFAULT 0,
+    PRIMARY KEY(ref_id,generation,rule_id)
 );
 CREATE TRIGGER immutable_order_rule BEFORE UPDATE OR DELETE OR TRUNCATE ON order_rule
     FOR EACH STATEMENT EXECUTE FUNCTION forbid_journal_mutation();

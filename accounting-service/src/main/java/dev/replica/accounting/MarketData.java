@@ -117,7 +117,12 @@ class MarketData {
         Quote fx = quote(q.currency(), date);
         BigDecimal value = balance.multiply(q.price()).multiply(fx.price()).setScale(2, HALF_EVEN);
         BigDecimal cost = null;
-        if ("CLIENT_SECURITIES".equals(position.get("pos_type"))) {
+        if ("CLIENT_SECURITIES".equals(position.get("pos_type"))
+                && !db.queryForObject(
+                        "SELECT EXISTS(SELECT FROM security WHERE asset_id=? AND instrument_type IN"
+                            + " ('FUTURE','OPTION'))",
+                        Boolean.class,
+                        position.get("asset"))) {
             var inventory = costs.inventory(id, date, average);
             cost =
                     inventory.currency() == null

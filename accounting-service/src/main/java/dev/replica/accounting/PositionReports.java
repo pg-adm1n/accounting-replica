@@ -53,7 +53,7 @@ class PositionReports {
                 SELECT e.event_key,e.event_id,e.event_version,e.source,e.biz_type,e.event_status,e.booking_date,
                        e.trade_date,e.settlement_date,e.value_date,e.fee_schedule,e.actor,e.recorded_at,e.client_account_id,e.currency,e.depot_id,e.asset_id,e.counter_currency,e.due_date,
                        t.pko_code,t.tx_id
-                FROM booking_event e JOIN booking_tx t USING(event_key) WHERE e.ref_id=? ORDER BY t.tx_id
+                FROM booking_event e JOIN effective_tx t ON e.event_key=t.effective_key WHERE e.ref_id=? ORDER BY t.tx_id
                 """,
                 refId);
     }

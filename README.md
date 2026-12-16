@@ -31,7 +31,7 @@ flowchart LR
 
 ## 关键约束
 
-- **借贷平衡在写入时强制**：分录 delta 一律借正贷负（DR = +，CR = −），每个 (订单, PKO, 事件状态, 事件键) 批次在 Contractual 和 Actual 两个口径上都必须合计为 0，否则拒绝（422）。
+- **借贷平衡在写入时强制**：分录 delta 一律借正贷负（DR = +，CR = −），每个 (订单, PKO, 事件状态, 代次, 事件键) 批次在 Contractual 和 Actual 两个口径上都必须合计为 0，否则拒绝（422）。
 - **记账与头寸在同一事务**：多 PKO 扇出和 Storno 要么全部落账，要么全部回滚；所以记账（Book Engine）和头寸维护（Position keeping）不拆成两个服务。
 - **按事件去重**。以来源和事件 ID 标识新请求。未传 ID 时沿用订单号和状态。同键同内容重试返回空的新增分录集合，改动载荷返回 409。通过 `GET /positions/events?refId=...` 查询原凭证。
 - **按订单串行**。成交时保存路由、分录规则和系统账户。分批交割显式传 `partial=true` 和唯一 `eventId`。冲正必须匹配原单的业务类型和客户，未知原单拒绝。
@@ -40,23 +40,45 @@ flowchart LR
 - **记账日与历史**：每条分录带 `booking_date`（请求可传 `bookingDate`，默认为业务时区 `BUSINESS_ZONE`（默认 Europe/Zurich）的当天；不能是未来，也不能早于同一 `refId` 已有的记账日）。历史头寸从最近一次冻结快照及后续流水回算，无快照时回放全部流水。冻结日及之前禁止新增记账。
 - **GL 获取头寸**。gl-service 只读 Accounting 的头寸批次。发布时独立保存报表、贡献明细和映射规则。
 
+- **主分录及派生分录**。系统模板 `primary_rule` 与对手规则 `booking_rule` 在首次记账时按订单保存。每个现金币种先经过净额头寸，再按 `TOTAL` 汇总到账。分批交割按事件键去重，整单重记另有代次。
+- **GL 方向与表外**。账户规则优先于类型规则，按科目的借贷方向展示余额，已关闭科目禁止归集。托管与清算合约按资产独立检查表外数量平衡。证券佣金沿用 4020 / P200，汇兑损益使用 4040 / P400。
+- **数据库升级**。沿用 Accounting V1–V6、GL V1–V4，后续迁移分别至 V12、V8。参考结构见 [db/schema.sql](db/schema.sql)。仅在有记录的情况下恢复旧订单条款。V5 以前无法可靠恢复的订单保留流水并列入人工核对。早期本地试验分支的同号迁移与此版本不兼容，请勿直接用于已有试验库。
+
 ## 业务类型与事件状态
 
 上游每次状态变化都调一次 `POST /bookings`：`TEMP_BOOKED` = 交易日（已成交未交割），`BOOKED` = 交割日，`REVERSED` = 冲正。
 
 | bizType | TEMP_BOOKED（交易日） | BOOKED（交割日） |
 |---|---|---|
+| `FX_SPOT` | — | 两币种通过各自的外汇清算头寸平衡 |
 | `DEPOSIT` | — | IFRS + Local GAAP |
 | `WIRE_OUT` | 仅 IFRS（经过渡户） | IFRS 冲过渡户 + Local GAAP 一步记账 |
-| `FX_SPOT` | — | 两币种通过各自的外汇清算头寸平衡 |
 | `SEC_BUY` / `SEC_SELL` | 仅 IFRS：现金挂过渡户，证券按数量记合同口径 | IFRS 冲过渡户、现金与证券落实际口径；Local GAAP 一步记账 |
+| `FUT_BUY` / `FUT_SELL`、`VAR_MARGIN_IN` / `VAR_MARGIN_OUT` | — | IFRS + Local GAAP，两个口径一次记账 |
+| `OPT_BUY` / `OPT_SELL`、`OPT_EXERCISE`、`OPT_EXPIRE` | — | IFRS + Local GAAP，两个口径一次记账 |
 
-**客户买入证券（`SEC_BUY`）**：金额项 `PRINCIPAL`（现金）、可选 `FEE`、`QUANTITY`（证券数量），另需 `depotId`（客户托管账户）和 `assetId`（证券代码，如 ISIN）。证券头寸在第一次记账时按（托管账户, 证券, PKO）自动开立，客户托管头寸为贷方（银行代客户持有），银行在托管行的头寸为借方。客户证券是托管资产，**不进银行资产负债表**，所以 GL 只归集现金头寸；证券在 `GET /positions` 中按数量查看。借贷平衡按资产分别校验：美元合计为 0，每只证券的数量合计为 0。`PRINCIPAL` 和 `QUANTITY` 必填（`required_book_kind`）；同一订单的交割必须落在交易日用过的同一客户账户、托管账户和证券上。
+手续费的目标账户按业务区分：汇出手续费记 `ACC_FEE_INC`（支付手续费收入），证券佣金记 `ACC_FEE_SEC`（证券佣金收入）。
+
+**客户买入证券（`SEC_BUY`）**：金额项 `PRINCIPAL`（现金）、可选 `FEE`、`QUANTITY`（证券数量），另需 `depotId`（客户托管账户）和 `assetId`（证券代码，如 ISIN）。证券头寸在第一次记账时按（托管账户, 证券, PKO）自动开立，客户托管头寸为贷方（银行代客户持有），银行在托管行的头寸为借方。客户证券是托管资产，**不进银行资产负债表**，在 GL 里按数量列在表外部分；也可以在 `GET /positions` 中按数量查看。借贷平衡按资产分别校验：美元合计为 0，每只证券的数量合计为 0。`PRINCIPAL` 和 `QUANTITY` 必填（`required_book_kind`）；同一订单的交割必须落在交易日用过的同一客户账户、托管账户和证券上。
+
+**标的类型**：证券主数据表 `security` 记录代码、类型（`EQUITY` / `BOND` / `FUND` / `FUTURE` / `OPTION`），衍生品另有合约乘数和到期日。`biz_type_instrument` 规定每个业务类型能交易哪些类型，这些业务类型的请求必须带主数据里有的 `assetId`。所有金额（成交金额、应计利息、变动保证金、权利金、行权结算款）都由上游算好传入，accounting 不看价格和乘数。现金精度由资产主数据控制，股票数量最多 8 位、基金和债券最多 4 位，期货和期权按整数张记账；债券的 `QUANTITY` 是面值。
+
+| bizType | 标的 | 金额项（* 必填） | 记账 |
+|---|---|---|---|
+| `SEC_BUY` | 股票、债券、基金 | `PRINCIPAL`*、`QUANTITY`*、`FEE`、`ACCRUED_INTEREST`（仅债券） | 应计利息和成交金额一样由客户付给市场 |
+| `SEC_SELL` | 股票、债券、基金 | 同上 | `SEC_BUY` 的反向：客户交出证券、收到现金，手续费仍由客户付 |
+| `FUT_BUY` / `FUT_SELL` | 期货 | `QUANTITY`*（张数）、`FEE` | 客户托管户对清算所（`DEP_CCP`）记张数，可多可空 |
+| `VAR_MARGIN_IN` / `VAR_MARGIN_OUT` | 期货 | `VARIATION_MARGIN`* | 每日盯市盈亏：客户收到 / 付出现金，对方是银行现金 |
+| `OPT_BUY` / `OPT_SELL` | 期权 | `QUANTITY`*、`PREMIUM`*、`FEE` | 只做多头：买入付权利金，卖出平仓收权利金 |
+| `OPT_EXERCISE` | 期权 | `QUANTITY`*、`PRINCIPAL`、`FEE` | 平掉合约；现金交割时 `PRINCIPAL` 是客户收到的结算款，实物交割由上游另记一笔 `SEC_BUY` / `SEC_SELL` |
+| `OPT_EXPIRE` | 期权 | `QUANTITY`* | 到期作废，平掉合约 |
 
 ## 接口
 
 | 服务 | 接口 | 说明 |
 |---|---|---|
+| accounting | `POST /bookings/{refId}/rebook` | 镜像当前代并用当前规则重放原始事件。每次成功调用产生新代次，超时先查询流水 |
+| accounting | `POST /bookings/rebook` | 已交割费用的目标户更正，默认预览，认证模式下需双人复核 |
 | accounting | `POST /bookings` | 提交事件状态记账；`REVERSED` 触发 Storno |
 | accounting | `GET /positions?pko=&asOf=` | 实时头寸，或回算到某日日终的头寸 |
 | accounting | `GET /bookings?refId=` / `?posId=&asOf=` | 某订单在所有 PKO 的分录，或某头寸的分录 |

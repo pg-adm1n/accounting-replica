@@ -19,22 +19,33 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Read-only GL: pulls one PKO's positions from accounting-service (live, or rebuilt as of a date)
- * and maps them onto a BALSTRU chart. Only cash positions are on balance: securities held for
- * clients are custody assets of the client, kept in quantities, and stay out of the bank's GL.
- * Positions are debit-positive; liability and P&L accounts are presented credit-positive. Never
- * writes back to accounting.
+ * and maps them onto a BALSTRU chart. Never writes back to accounting.
+ *
+ * <p>Amounts roll up as raw debit-positive balances; each account is then presented by its own
+ * balance side (D shows the raw balance, C shows it negated), so debit and credit accounts can
+ * share an owner. Rules naming an account (a ledger container) win over rules naming a position
+ * type. Securities are custody holdings: they map only to OFF_BALANCE accounts, in quantities, and
+ * that section must net to zero on its own.
  */
 @Service
 class BalanceEngine {
 
     record Structure(String name, String pkoCode, String basis) {}
 
-    record Rule(String posType, String side, String target, String container) {}
+    record Rule(String accountId, String posType, String side, String target, String container) {}
 
-    record Node(String balaccId, String parentId, String name, String nodeType, String category) {}
+    record Node(
+            String balaccId,
+            String parentId,
+            String name,
+            String nodeType,
+            String category,
+            String credDeb,
+            boolean closed) {}
 
     record Account(
             String balaccId,
@@ -42,6 +53,8 @@ class BalanceEngine {
             String name,
             String nodeType,
             String category,
+            String credDeb,
+            boolean closed,
             BigDecimal amount) {}
 
     record Report(
@@ -65,12 +78,14 @@ class BalanceEngine {
             String posId,
             String accountId,
             String posType,
+            String asset,
             String ruleSide,
             BigDecimal balance,
             BigDecimal presentedAmount,
             String containerId,
             String currency,
-            BigDecimal rate) {}
+            BigDecimal rate,
+            BigDecimal raw) {}
 
     record Drilldown(
             String balstruId,
@@ -82,10 +97,11 @@ class BalanceEngine {
             BigDecimal amount,
             List<Contribution> contributions) {}
 
+    /** {@code raw} holds debit-positive balances per account, rolled up the tree. */
     private record Computation(
             Structure structure,
             List<Node> nodes,
-            Map<String, BigDecimal> amounts,
+            Map<String, BigDecimal> raw,
             List<Contribution> contributions,
             List<String> unmapped,
             Long snapshot,
@@ -112,9 +128,10 @@ class BalanceEngine {
     private Report report(String balstruId, LocalDate asOf, Computation c) {
         BigDecimal assets = BigDecimal.ZERO;
         BigDecimal liabilitiesAndPnl = BigDecimal.ZERO;
+        BigDecimal offBalanceNet = BigDecimal.ZERO;
         List<Account> accounts = new ArrayList<>();
         for (Node n : c.nodes()) {
-            BigDecimal amount = c.amounts().get(n.balaccId());
+            BigDecimal raw = c.raw().get(n.balaccId());
             accounts.add(
                     new Account(
                             n.balaccId(),
@@ -122,16 +139,27 @@ class BalanceEngine {
                             n.name(),
                             n.nodeType(),
                             n.category(),
-                            amount));
+                            n.credDeb(),
+                            n.closed(),
+                            presented(n, raw)));
             if (n.parentId() == null) {
-                if ("ASSET".equals(n.category())) {
-                    assets = assets.add(amount);
-                } else {
-                    liabilitiesAndPnl = liabilitiesAndPnl.add(amount);
+                switch (n.category()) {
+                    case "ASSET" -> assets = assets.add(raw);
+                    case "OFF_BALANCE" -> offBalanceNet = offBalanceNet.add(raw);
+                    default -> liabilitiesAndPnl = liabilitiesAndPnl.subtract(raw);
                 }
             }
         }
-        boolean balanced = assets.compareTo(liabilitiesAndPnl) == 0 && c.unmapped().isEmpty();
+        // Debits equal credits on the balance sheet, and separately in the off-balance section.
+        var byAsset = new HashMap<String, BigDecimal>();
+        c.contributions().stream()
+                .filter(x -> x.rate() == null)
+                .forEach(x -> byAsset.merge(x.asset(), x.balance(), BigDecimal::add));
+        boolean balanced =
+                byAsset.values().stream().allMatch(x -> x.signum() == 0)
+                        && assets.compareTo(liabilitiesAndPnl) == 0
+                        && offBalanceNet.signum() == 0
+                        && c.unmapped().isEmpty();
         return new Report(
                 balstruId,
                 c.structure().name(),
@@ -139,8 +167,8 @@ class BalanceEngine {
                 c.structure().basis(),
                 asOf,
                 accounts,
-                assets,
-                liabilitiesAndPnl,
+                scaled(assets),
+                scaled(liabilitiesAndPnl),
                 c.unmapped(),
                 balanced);
     }
@@ -172,7 +200,7 @@ class BalanceEngine {
                 node.nodeType(),
                 node.category(),
                 asOf,
-                c.amounts().get(balaccId),
+                presented(node, c.raw().get(balaccId)),
                 below);
     }
 
@@ -218,7 +246,7 @@ class BalanceEngine {
         return jdbc
                 .query(
                         "SELECT snapshot_id,payload FROM frozen_report WHERE report_id=? AND"
-                            + " balstru_id=?",
+                                + " balstru_id=?",
                         (rs, i) -> {
                             Contents c = json.readValue(rs.getString(2), Contents.class);
                             return new Published(
@@ -252,7 +280,8 @@ class BalanceEngine {
             Node target = nodes.get(r.target());
             if (target == null || !target.nodeType().equals("LEAF")) throw invalidChart();
             for (Rule other : rules.subList(0, i)) {
-                if (r.posType().equals(other.posType())
+                if (java.util.Objects.equals(r.posType(), other.posType())
+                        && java.util.Objects.equals(r.accountId(), other.accountId())
                         && (r.container() == null
                                 || other.container() == null
                                 || r.container().equals(other.container()))
@@ -273,7 +302,7 @@ class BalanceEngine {
                 jdbc
                         .query(
                                 "SELECT name, pko_code, balance_basis FROM balstru WHERE balstru_id"
-                                        + " = ?",
+                                    + " = ?",
                                 (rs, i) ->
                                         new Structure(
                                                 rs.getString(1), rs.getString(2), rs.getString(3)),
@@ -288,7 +317,7 @@ class BalanceEngine {
         List<Node> nodes =
                 jdbc.query(
                         """
-                        SELECT balacc_id, parent_id, name, node_type, category
+                        SELECT balacc_id, parent_id, name, node_type, category, cred_deb, closed
                         FROM balacc WHERE balstru_id = ? ORDER BY balacc_id""",
                         (rs, i) ->
                                 new Node(
@@ -296,21 +325,38 @@ class BalanceEngine {
                                         rs.getString(2),
                                         rs.getString(3),
                                         rs.getString(4),
-                                        rs.getString(5)),
+                                        rs.getString(5),
+                                        rs.getString(6),
+                                        rs.getBoolean(7)),
                         balstruId);
         Map<String, Node> nodeById = new HashMap<>();
         nodes.forEach(n -> nodeById.put(n.balaccId(), n));
+        // Off-balance and balance-sheet accounts never share a tree, so each section rolls up and
+        // balances on its own.
+        for (Node n : nodes) {
+            Node parent = n.parentId() == null ? null : nodeById.get(n.parentId());
+            if (parent != null
+                    && "OFF_BALANCE".equals(n.category())
+                            != "OFF_BALANCE".equals(parent.category())) {
+                throw new ResponseStatusException(
+                        HttpStatus.INTERNAL_SERVER_ERROR,
+                        "Balance structure %s mixes off-balance and balance-sheet accounts: %s under %s"
+                                .formatted(balstruId, n.balaccId(), parent.balaccId()));
+            }
+        }
+        // Ledger-container rules (by account) first, then rules by position type.
         List<Rule> rules =
                 jdbc.query(
                         """
-                        SELECT pos_type, balance_side, target_balacc_id, container_id
-                        FROM balstru_rule WHERE balstru_id = ? ORDER BY rule_id""",
+                        SELECT account_id, pos_type, balance_side, target_balacc_id, container_id
+                        FROM balstru_rule WHERE balstru_id = ? ORDER BY (account_id IS NULL), rule_id""",
                         (rs, i) ->
                                 new Rule(
                                         rs.getString(1),
                                         rs.getString(2),
                                         rs.getString(3),
-                                        rs.getString(4)),
+                                        rs.getString(4),
+                                        rs.getString(5)),
                         balstruId);
         validateChart(nodeById, rules);
         PositionBatch batch;
@@ -359,67 +405,74 @@ class BalanceEngine {
                 throw new IllegalStateException(
                         "accounting-service sent no assetKind for " + p.posId());
             }
-            if ("SECURITY".equals(p.assetKind())) {
-                continue;
-            }
             BigDecimal balance =
                     "CONTRACTUAL".equals(stru.basis()) ? p.contractualBalance() : p.actualBalance();
             if (balance.signum() == 0) {
                 continue;
             }
-            List<Rule> matches =
+            Optional<Rule> rule =
                     rules.stream()
                             .filter(
                                     r ->
-                                            r.posType().equals(p.posType())
+                                            (r.accountId() == null
+                                                            || r.accountId().equals(p.accountId()))
+                                                    && (r.posType() == null
+                                                            || r.posType().equals(p.posType()))
+                                                    && (r.container() == null
+                                                            || r.container()
+                                                                    .equals(p.containerId()))
                                                     && matchesSide(r.side(), balance))
-                            .filter(
-                                    r ->
-                                            r.container() == null
-                                                    || r.container().equals(p.containerId()))
-                            .toList();
-            if (matches.size() != 1
-                    || !"LEAF".equals(nodeById.get(matches.getFirst().target()).nodeType())) {
+                            .findFirst();
+            Node leaf = rule.map(r -> nodeById.get(r.target())).orElse(null);
+            // Unmapped: no rule, a closed or non-leaf target, or a security outside the off-balance
+            // section (or the reverse).
+            if (leaf == null
+                    || leaf.closed()
+                    || !"LEAF".equals(leaf.nodeType())
+                    || "SECURITY".equals(p.assetKind()) != "OFF_BALANCE".equals(leaf.category())) {
                 unmapped.add(p.posId());
                 continue;
             }
-            Node leaf = nodeById.get(matches.getFirst().target());
-            BigDecimal rate = batch.usdRates().get(p.asset());
-            if (rate == null || rate.signum() <= 0)
+            boolean security = "SECURITY".equals(p.assetKind());
+            BigDecimal rate = security ? null : batch.usdRates().get(p.asset());
+            if (!security && (rate == null || rate.signum() <= 0))
                 throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Missing FX rate");
-            BigDecimal usd = balance.multiply(rate).setScale(2, java.math.RoundingMode.HALF_EVEN);
-            BigDecimal presented = "ASSET".equals(leaf.category()) ? usd : usd.negate();
+            BigDecimal rawAmount =
+                    security
+                            ? balance
+                            : balance.multiply(rate).setScale(2, java.math.RoundingMode.HALF_EVEN);
             contributions.add(
                     new Contribution(
                             leaf.balaccId(),
                             p.posId(),
                             p.accountId(),
                             p.posType(),
-                            matches.getFirst().side(),
-                            balance,
-                            presented,
-                            p.containerId(),
                             p.asset(),
-                            rate));
+                            rule.get().side(),
+                            scaled(balance),
+                            presented(leaf, rawAmount),
+                            p.containerId(),
+                            security ? null : p.asset(),
+                            rate,
+                            rawAmount));
         }
 
-        Map<String, BigDecimal> amounts = new HashMap<>();
+        Map<String, BigDecimal> raw = new HashMap<>();
         for (Node n : nodes) {
             if ("LEAF".equals(n.nodeType())) {
-                amounts.put(
+                raw.put(
                         n.balaccId(),
                         contributions.stream()
                                 .filter(con -> con.leafId().equals(n.balaccId()))
-                                .map(Contribution::presentedAmount)
-                                .reduce(BigDecimal.ZERO, BigDecimal::add)
-                                .setScale(2));
+                                .map(Contribution::raw)
+                                .reduce(BigDecimal.ZERO, BigDecimal::add));
             }
         }
         for (Node n : nodes) {
-            rollup(n, nodes, amounts);
+            rollup(n, nodes, raw);
         }
         return new Computation(
-                stru, nodes, amounts, contributions, unmapped, batch.closedSnapshot(), rules);
+                stru, nodes, raw, contributions, unmapped, batch.closedSnapshot(), rules);
     }
 
     private static URI positionsUri(UriBuilder b, String pko, LocalDate asOf) {
@@ -446,6 +499,19 @@ class BalanceEngine {
         return false;
     }
 
+    /**
+     * Debit-side accounts show the raw debit-positive balance; credit-side accounts show it
+     * negated.
+     */
+    private static BigDecimal presented(Node node, BigDecimal raw) {
+        return scaled("D".equals(node.credDeb()) ? raw : raw.negate());
+    }
+
+    /** Cash keeps 2 decimals; a quantity keeps the up to 4 it was booked with (fund units). */
+    private static BigDecimal scaled(BigDecimal amount) {
+        return amount.setScale(Math.max(2, amount.stripTrailingZeros().scale()));
+    }
+
     private static boolean matchesSide(String side, BigDecimal balance) {
         return switch (side) {
             case "DEBIT" -> balance.signum() > 0;
@@ -463,8 +529,7 @@ class BalanceEngine {
                 nodes.stream()
                         .filter(child -> node.balaccId().equals(child.parentId()))
                         .map(child -> rollup(child, nodes, amounts))
-                        .reduce(BigDecimal.ZERO, BigDecimal::add)
-                        .setScale(2);
+                        .reduce(BigDecimal.ZERO, BigDecimal::add);
         amounts.put(node.balaccId(), total);
         return total;
     }

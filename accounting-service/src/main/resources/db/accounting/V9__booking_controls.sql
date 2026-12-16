@@ -1,33 +1,26 @@
--- Freeze the product side and leave only the counterpart assignment configurable.
--- Existing order_rule rows stay immutable, including those created before this migration.
-CREATE TABLE primary_template AS SELECT * FROM booking_rule
- WHERE target_role IN ('CLIENT_ACC','CLIENT_DEPOT');
-ALTER TABLE primary_template ADD PRIMARY KEY(rule_id);
-ALTER TABLE primary_template ADD UNIQUE(pko_code,biz_type,event_status,book_kind);
-ALTER TABLE primary_template ADD FOREIGN KEY(pko_code) REFERENCES pko;
-CREATE TRIGGER protect_template BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON primary_template
+-- Preserve the published rule tables. Their views expose the original names of the position API.
+CREATE VIEW primary_template AS SELECT * FROM primary_rule;
+CREATE TRIGGER protect_template BEFORE UPDATE OR DELETE OR TRUNCATE ON primary_rule
     FOR EACH STATEMENT EXECUTE FUNCTION forbid_journal_mutation();
-
-CREATE TABLE counterpart_rule AS SELECT * FROM booking_rule
- WHERE target_role NOT IN ('CLIENT_ACC','CLIENT_DEPOT');
-ALTER TABLE counterpart_rule ADD PRIMARY KEY(rule_id);
-ALTER TABLE counterpart_rule ADD FOREIGN KEY(pko_code) REFERENCES pko;
-ALTER TABLE counterpart_rule ADD FOREIGN KEY(target_role) REFERENCES system_account(role);
-ALTER TABLE counterpart_rule ALTER target_role SET NOT NULL;
-CREATE FUNCTION guard_counterpart() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF (to_jsonb(NEW)-'target_role') <> (to_jsonb(OLD)-'target_role')
-        OR NEW.book_kind NOT IN ('FEE','TAX','EXTERNAL_FEE')
-        OR NEW.target_role NOT IN ('FEE_INCOME','TAX_PAYABLE','EXTERNAL_PAYABLE') THEN
-        RAISE EXCEPTION 'Only internal charge destinations can change';
-    END IF;
-    RETURN NEW;
-END $$;
-CREATE TRIGGER counter_update BEFORE UPDATE ON counterpart_rule FOR EACH ROW EXECUTE FUNCTION guard_counterpart();
-CREATE TRIGGER counter_structure BEFORE INSERT OR DELETE OR TRUNCATE ON counterpart_rule
-    FOR EACH STATEMENT EXECUTE FUNCTION forbid_journal_mutation();
-CREATE VIEW active_booking_rule AS SELECT * FROM primary_template UNION ALL SELECT * FROM counterpart_rule;
-CREATE TRIGGER retired_rules BEFORE UPDATE OR DELETE OR TRUNCATE ON booking_rule
+CREATE VIEW counterpart_rule AS SELECT rule_id,pko_code,biz_type,event_status,book_kind,
+    dest_role AS target_role FROM booking_rule;
+-- A fixed suspense counter wins over configuration. A missing counter remains visible for rejection.
+CREATE VIEW active_booking_rule AS
+ SELECT p.rule_id*2 AS rule_id,p.pko_code,p.biz_type,p.event_status,p.book_kind,p.target_role,p.side,
+        p.affects_contractual,p.affects_actual FROM primary_rule p
+ UNION ALL
+ SELECT p.rule_id*2+1,p.pko_code,p.biz_type,p.event_status,p.book_kind,
+        coalesce(p.counter_role,b.dest_role,'MISSING'),CASE p.side WHEN 'DR' THEN 'CR' ELSE 'DR' END,
+        p.affects_contractual,p.affects_actual
+ FROM primary_rule p LEFT JOIN booking_rule b USING(pko_code,biz_type,event_status,book_kind);
+CREATE TABLE order_generation (
+    ref_id text PRIMARY KEY, generation int NOT NULL CHECK(generation>=0)
+);
+CREATE TABLE replay_event (
+    event_key text PRIMARY KEY, original_key text NOT NULL REFERENCES booking_event,
+    generation int NOT NULL, UNIQUE(original_key,generation)
+);
+CREATE TRIGGER immutable_replay BEFORE UPDATE OR DELETE OR TRUNCATE ON replay_event
     FOR EACH STATEMENT EXECUTE FUNCTION forbid_journal_mutation();
 
 ALTER TABLE booking_event ADD COLUMN trade_date date, ADD COLUMN settlement_date date,

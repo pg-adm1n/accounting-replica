@@ -1,6 +1,6 @@
 # 架构图
 
-本文展示基础路径。完整的事件、未结、批次及估值接口见 [Position 任务与验收](../TASKS_POSITION_BOOKING_KEEPING.md)。按笔计费、主分录与对手分录、净额头寸、总账容器及重记的目标结构见[七人研发路线图](accounting-gl-roadmap.md)。
+本文展示记账、净额、整单重记和表外归集。分批交割、费用更正、对账及冻结流程见 [Position 任务与验收](../TASKS_POSITION_BOOKING_KEEPING.md)。
 
 图用 Mermaid 写，GitHub 上直接渲染。对应代码：`accounting-service`（`BookEngine`、`AccountingController`）、`gl-service`（`BalanceEngine`、`GlController`），表结构见各服务的 Flyway 脚本。
 
@@ -49,25 +49,26 @@ sequenceDiagram
 
     U->>C: POST /bookings (refId, bizType, eventStatus, amounts ...)
     C->>B: book(req)
-    B->>B: 校验必填字段、金额（正数、资产精度、上限）
+    B->>B: 校验必填字段、金额（正数、按资产主数据校验精度、上限）
     B->>DB: pg_advisory_xact_lock(refId)，同一订单串行
     B->>B: 取业务时区今天，校验 bookingDate 范围
-    B->>DB: 核对事件摘要、原单及未结项，验证期间可写
     alt eventStatus = REVERSED
-        B->>DB: 读该 refId 未冲正的分录
+        B->>DB: 读该 refId 未冲正的分录（当前一代）
         B->>DB: 追加镜像分录（storno_of 指向原分录）
     else 其他状态
-        B->>DB: 首次保存主分录模板、对手规则和账户，按 order_rule 找 PKO
+        B->>DB: pko_routing 查出要记账的 PKO
         B->>DB: 已冲正？是则 422
         loop 每个 PKO
-            B->>DB: 按事件键插入 booking_batch
-            B->>DB: 读 order_rule，寻户并计算客户净额
+            B->>DB: 校验请求摘要与成交条件，写入事件批次
+            Note over B,DB: 同事件同载荷不重复入账，内容冲突返回 409
+            B->>DB: 读 primary_rule 生成主分录；客户现金先记净额头寸，合计再记客户账户
+            B->>DB: 读 booking_rule，按 book kind 为每条主分录生成派生（对冲）分录
             B->>B: 按资产校验借贷合计为 0（合同口径 / 实际口径）
             B->>DB: INSERT booking_tx，按 pos_id 顺序更新 position
         end
     end
     B-->>C: BookingResult(postedTxIdsByPko)
-    C-->>U: 200，事件冲突 409，业务拒绝 422（整笔回滚）
+    C-->>U: 200，冲突 409，业务拒绝 422（整笔回滚）
 ```
 
 ## 3. 多 PKO 扇出：以 `SEC_BUY` 为例
@@ -81,8 +82,8 @@ flowchart TB
     r["REVERSED<br/>冲正"]
 
     subgraph ifrs["IFRS_PKO"]
-        i1["合同口径<br/>客户现金 DR 10,000 / 过渡户 CR 10,000<br/>托管行证券 DR 100 / 客户托管 CR 100"]
-        i2["冲过渡户：过渡户 DR / 银行现金 CR（合同）<br/>实际口径：客户现金 DR / 银行现金 CR<br/>托管行证券 DR / 客户托管 CR"]
+        i1["合同口径<br/>客户现金 DR 10,000（经净额头寸）/ 过渡户 CR 10,000<br/>客户托管 CR 100 / 托管行证券 DR 100"]
+        i2["冲过渡户：过渡户 DR / 银行现金 CR（合同）<br/>实际口径：客户现金 DR / 银行现金 CR<br/>客户托管 CR / 托管行证券 DR"]
     end
 
     subgraph lg["LOCAL_GAAP_PKO"]
@@ -96,7 +97,7 @@ flowchart TB
     r -.-> lg
 ```
 
-借贷平衡按资产分别校验：USD 合计为 0，每只证券的数量合计为 0。证券是客户托管资产，不进 GL。
+每对分录里，前一项是主分录（系统定义），后一项是派生分录（银行按 book kind 配置目标账户）。借贷平衡按资产分别校验：USD 合计为 0，每只证券的数量合计为 0。证券是客户托管资产，在 GL 里按数量列在表外部分。
 
 ## 4. GL 查询与下钻
 
@@ -109,8 +110,8 @@ sequenceDiagram
     Q->>G: GET /gl/IFRS_BS_PNL?asOf=2026-12-10
     G->>A: GET /positions/batch?pko=IFRS_PKO&asOf=2026-12-10
     A-->>G: 由 booking_tx 回算的头寸
-    G->>G: 跳过 SECURITY 头寸，按 balstru_rule 映射到科目<br/>余额方向决定存款 / 透支重分类
-    G->>G: 科目树汇总、试算平衡
+    G->>G: 按 balstru_rule 映射到叶子科目<br/>先按账户（ledger container），再按头寸类型<br/>余额方向决定存款 / 透支重分类；证券只进表外科目
+    G->>G: 按原始余额（借正贷负）汇总科目树<br/>各科目按自己的借 / 贷方向展示<br/>表内、表外分别校验借贷相等
     G-->>Q: 科目余额
 
     Q->>G: GET /gl/IFRS_BS_PNL/accounts/1020
@@ -127,23 +128,24 @@ sequenceDiagram
 erDiagram
     pko ||--o{ position : "pko_code"
     pko ||--o{ pko_routing : "pko_code"
-    pko ||--o{ primary_template : "固定客户分录"
-    pko ||--o{ counterpart_rule : "内部对手分录"
+    pko ||--o{ primary_rule : "pko_code"
+    pko ||--o{ booking_rule : "pko_code"
     pko ||--o{ booking_batch : "pko_code"
-    pko_routing }o--o{ order_rule : "按订单保存路由和规则"
-    counterpart_rule }o--|| system_account : "target_role 寻户（非客户角色）"
-    booking_batch ||--|{ booking_tx : "订单 + PKO + 事件状态 + 事件键"
-    booking_event ||--o{ event_component : "订单条款及交割金额"
-    booking_event ||--o{ position_net : "净额与明细"
-    position_container ||--o{ position : "承载头寸"
+    pko_routing }o--o{ primary_rule : "按 bizType + eventStatus + PKO 选主分录规则"
+    primary_rule }o--o| booking_rule : "按 book kind 找派生分录目标"
+    booking_rule }o--|| system_account : "dest_role 寻户"
+    booking_batch ||--|{ booking_tx : "一批 = 订单 + PKO + 事件状态 + 代次 + 事件键"
     position ||--o{ booking_tx : "分录落到头寸"
-    booking_tx |o--o| booking_tx : "storno_of 冲正"
+    booking_tx |o--o| booking_tx : "storno_of 冲正 / 重记前冲销"
+    position_container ||--o{ position : "账户归属"
+    booking_event ||--o{ position_net : "分项和扫平"
+    booking_event ||--o{ event_component : "事件请求的金额"
 
     position {
         text pos_id PK
         text account_id
         text pko_code FK
-        text pos_type
+        text pos_type "含 NET 净额头寸"
         text asset "币种或证券代码"
         text asset_kind "CASH 或 SECURITY"
         numeric contractual_balance
@@ -152,26 +154,39 @@ erDiagram
     booking_batch {
         text ref_id PK
         text pko_code PK
-        text event_status PK
+        text event_status PK "含 REVERSED、REBOOKED"
+        int generation PK
         text event_key PK
     }
     booking_tx {
         bigint tx_id PK
         text ref_id FK
+        int generation FK
+        text event_key FK
         text pos_id FK
-        text book_kind
+        text book_kind "含 TOTAL"
         date booking_date
         numeric contractual_delta
         numeric actual_delta
         bigint storno_of FK "唯一"
     }
-    booking_rule {
+    primary_rule {
         text pko_code FK
         text biz_type
         text event_status
         text book_kind
         text target_role
         text side "DR 或 CR"
+        boolean affects_contractual
+        boolean affects_actual
+        text counter_role "系统固定的对冲角色，可空"
+    }
+    booking_rule {
+        text pko_code FK
+        text biz_type
+        text event_status
+        text book_kind "唯一键之一"
+        text dest_role
     }
     pko_routing {
         text biz_type PK
@@ -181,6 +196,21 @@ erDiagram
     system_account {
         text role PK
         text account_id
+    }
+    booking_event {
+        text event_key PK
+        text ref_id
+        text event_status
+        bigint event_version
+        text biz_type
+        text client_account_id
+        text depot_id
+        text asset_id
+    }
+    event_component {
+        text event_key PK
+        text book_kind PK
+        numeric amount
     }
     pko {
         text pko_code PK
@@ -205,17 +235,20 @@ erDiagram
         text balacc_id PK
         text parent_id FK
         text node_type "OWNER 或 LEAF"
-        text category "ASSET / LIABILITY / PNL"
+        text category "ASSET / LIABILITY / PNL / EQUITY / OFF_BALANCE"
+        char cred_deb "D 借方 或 C 贷方"
+        boolean closed "只关闭，不删除"
     }
     balstru_rule {
         int rule_id PK
+        text account_id "ledger container，优先"
         text pos_type
         text balance_side "ANY / DEBIT / CREDIT"
         text target_balacc_id FK
     }
 ```
 
-`balstru_rule` 和 accounting 的 `position` 之间没有外键：两者在不同的库里，靠 `pko_code`、`pos_type` 和可选的 `container_id` 在运行时对上。
+`balstru_rule` 和 accounting 的 `position` 之间没有外键：两者在不同的库里，靠 `account_id`、`pos_type` 和 `pko_code` 在运行时对上。
 
 ## 6. Position 与 PKO
 
@@ -223,7 +256,7 @@ erDiagram
 
 ### 一个账户，每个 PKO 一行头寸
 
-下图是种子数据，加上客户 C 买入 `US0378331005` 后自动开立的证券头寸。Local GAAP 交割日一步记账、不经过渡户，所以没有过渡户头寸。
+下图是种子数据，加上客户 C 买入 `US0378331005` 后自动开立的证券头寸。`ACC_FEE_INC` 和 `ACC_FEE_SEC` 头寸类型相同，GL 靠账户把它们映射到不同科目；`ACC_NET` 是净额头寸，每次记账后都回到 0。Local GAAP 交割日一步记账、不经过渡户，所以没有过渡户头寸。
 
 ```mermaid
 flowchart LR
@@ -234,6 +267,8 @@ flowchart LR
         i_bank["POS_IFRS_BANK<br/>BANK_CASH · USD"]
         i_susp["POS_IFRS_SUSP<br/>SETTLEMENT_SUSPENSE · USD"]
         i_fee["POS_IFRS_FEE<br/>FEE_INCOME · USD"]
+        i_fee_sec["POS_IFRS_FEE_SEC<br/>FEE_INCOME · USD"]
+        i_net["POS_IFRS_NET<br/>NET · USD"]
         i_dep_c["IFRS_PKO/DEP_CLIENT_C/US0378331005<br/>CLIENT_SECURITIES · 证券"]
         i_dep_cust["IFRS_PKO/DEP_CUSTODIAN/US0378331005<br/>CUSTODY_SECURITIES · 证券"]
     end
@@ -245,6 +280,8 @@ flowchart LR
         a_bank["ACC_BANK_CASH"]
         a_susp["ACC_SUSPENSE"]
         a_fee["ACC_FEE_INC"]
+        a_fee_sec["ACC_FEE_SEC"]
+        a_net["ACC_NET"]
         a_dep_c["DEP_CLIENT_C"]
         a_dep_cust["DEP_CUSTODIAN"]
     end
@@ -255,6 +292,8 @@ flowchart LR
         l_cli_c["POS_LGAAP_CLI_C<br/>CLIENT_CASH · USD"]
         l_bank["POS_LGAAP_BANK<br/>BANK_CASH · USD"]
         l_fee["POS_LGAAP_FEE<br/>FEE_INCOME · USD"]
+        l_fee_sec["POS_LGAAP_FEE_SEC<br/>FEE_INCOME · USD"]
+        l_net["POS_LGAAP_NET<br/>NET · USD"]
         l_dep_c["LOCAL_GAAP_PKO/DEP_CLIENT_C/US0378331005<br/>CLIENT_SECURITIES · 证券"]
         l_dep_cust["LOCAL_GAAP_PKO/DEP_CUSTODIAN/US0378331005<br/>CUSTODY_SECURITIES · 证券"]
     end
@@ -265,6 +304,8 @@ flowchart LR
     i_bank --- a_bank --- l_bank
     i_susp --- a_susp
     i_fee --- a_fee --- l_fee
+    i_fee_sec --- a_fee_sec --- l_fee_sec
+    i_net --- a_net --- l_net
     i_dep_c -.- a_dep_c -.- l_dep_c
     i_dep_cust -.- a_dep_cust -.- l_dep_cust
 ```
@@ -282,13 +323,57 @@ flowchart TB
 
     subgraph perpko["对每个 PKO 分别执行"]
         direction TB
-        batch["booking_batch<br/>认领 (refId, pko_code, eventStatus, eventKey)"]
-        rules["order_rule<br/>按 pko_code 取该 PKO 自己的规则"]
-        role["target_role → 账户<br/>CLIENT_ACC → clientAccountId<br/>CLIENT_DEPOT → depotId<br/>其他角色 → system_account"]
+        batch["booking_batch<br/>认领 (refId, pko_code, eventStatus, generation, eventKey)"]
+        rules["primary_rule + booking_rule<br/>按 pko_code 取该 PKO 的主分录规则和派生分录目标"]
+        role["角色 → 账户<br/>CLIENT_ACC → clientAccountId（经净额头寸）<br/>CLIENT_DEPOT → depotId<br/>其他角色 → system_account"]
         pos["position<br/>按 (account_id, asset, pko_code) 找头寸<br/>证券头寸不存在则自动开立"]
         tx["booking_tx<br/>(pos_id, pko_code) 外键指向该 PKO 的头寸"]
         batch --> rules --> role --> pos --> tx
     end
 
     tx --> gl["GL：每个 BALSTRU 只读一个 PKO<br/>IFRS_BS_PNL ← IFRS_PKO 合同口径<br/>LGAAP_BS_PNL ← LOCAL_GAAP_PKO 实际口径"]
+```
+
+## 7. 主分录、派生分录与净额头寸
+
+以 IFRS 交易日的汇出（2,000 USD，手续费 15 USD）为例。左边是系统定义的主分录，右边是派生分录：手续费的目标账户由银行按 book kind 配置；交易日记入过渡户的那条由系统固定，保证交割日冲掉的是同一个过渡户。客户账户只看到一行合计。
+
+```mermaid
+flowchart LR
+    subgraph primary["主分录（primary_rule，系统定义）"]
+        p1["净额头寸 DR 2,000<br/>PRINCIPAL"]
+        p2["净额头寸 DR 15<br/>FEE"]
+        t1["净额头寸 CR 2,015<br/>TOTAL"]
+        t2["客户 B 账户 DR 2,015<br/>TOTAL"]
+    end
+    subgraph secondary["派生分录（booking_rule，银行配置）"]
+        s1["过渡户 CR 2,000<br/>PRINCIPAL → 过渡户（系统固定 counter_role）"]
+        s2["支付手续费收入 CR 15<br/>FEE → FEE_INCOME"]
+    end
+    p1 -- 对冲 --> s1
+    p2 -- 对冲 --> s2
+    p1 & p2 -. 合计 .-> t1
+    t1 -.- t2
+```
+
+净额头寸每次记账后都回到 0，所以不出现在 GL 里。
+
+## 8. 重新记账（rebook）
+
+```mermaid
+sequenceDiagram
+    participant O as 运营
+    participant B as BookEngine
+    participant DB as accounting 库
+
+    O->>DB: 修改 booking_rule（例如手续费改记另一个收入户）
+    O->>B: POST /bookings/{refId}/rebook
+    B->>DB: 订单加锁；已冲正则 422
+    B->>DB: 检查当前一代的每个事件都记录了请求内容
+    B->>DB: 当前一代分录全部镜像冲销（REBOOKED，代次不变）
+    loop 当前一代记录的每个事件
+        B->>DB: 用当前规则重新记账，代次 + 1
+    end
+    B-->>O: BookingResult（REBOOKED）
+    Note over B,DB: 之后上游重放旧事件是空操作；新事件和 Storno 都落在新一代
 ```
