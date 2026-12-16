@@ -47,5 +47,11 @@
             <version>17.12.0</version>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>io.zonky.test.postgres</groupId>
+            <artifactId>embedded-postgres-binaries-darwin-amd64</artifactId>
+            <version>17.12.0</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

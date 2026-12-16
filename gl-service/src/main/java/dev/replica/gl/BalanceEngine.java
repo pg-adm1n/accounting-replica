@@ -1,6 +1,17 @@
 package dev.replica.gl;
 
+import dev.replica.common.PositionBatch;
+import dev.replica.common.PositionBatch.Totals;
 import dev.replica.common.PositionView;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.UriBuilder;
+
 import java.math.BigDecimal;
 import java.net.URI;
 import java.time.LocalDate;
@@ -8,72 +19,110 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
-import org.springframework.core.ParameterizedTypeReference;
-import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClient;
-import org.springframework.web.server.ResponseStatusException;
-import org.springframework.web.util.UriBuilder;
 
 /**
  * Read-only GL: pulls one PKO's positions from accounting-service (live, or rebuilt as of a date)
- * and maps them onto a BALSTRU chart. Only cash positions are on balance: securities held for clients are
- * custody assets of the client, kept in quantities, and stay out of the bank's GL. Positions are debit-positive; liability and P&L accounts are
- * presented credit-positive. Never writes back to accounting.
+ * and maps them onto a BALSTRU chart. Only cash positions are on balance: securities held for
+ * clients are custody assets of the client, kept in quantities, and stay out of the bank's GL.
+ * Positions are debit-positive; liability and P&L accounts are presented credit-positive. Never
+ * writes back to accounting.
  */
 @Service
 class BalanceEngine {
 
-    private static final ParameterizedTypeReference<List<PositionView>> POSITIONS = new ParameterizedTypeReference<>() {
-    };
+    record Structure(String name, String pkoCode, String basis) {}
 
-    record Structure(String name, String pkoCode, String basis) {
-    }
+    record Rule(String posType, String side, String target, String container) {}
 
-    record Rule(String posType, String side, String target) {
-    }
+    record Node(String balaccId, String parentId, String name, String nodeType, String category) {}
 
-    record Node(String balaccId, String parentId, String name, String nodeType, String category) {
-    }
+    record Account(
+            String balaccId,
+            String parentId,
+            String name,
+            String nodeType,
+            String category,
+            BigDecimal amount) {}
 
-    record Account(String balaccId, String parentId, String name, String nodeType, String category, BigDecimal amount) {
-    }
+    record Report(
+            String balstruId,
+            String name,
+            String pkoCode,
+            String basis,
+            LocalDate asOf,
+            List<Account> accounts,
+            BigDecimal assets,
+            BigDecimal liabilitiesAndPnl,
+            List<String> unmappedPositions,
+            boolean balanced) {}
 
-    record Report(String balstruId, String name, String pkoCode, String basis, LocalDate asOf, List<Account> accounts,
-                  BigDecimal assets, BigDecimal liabilitiesAndPnl, List<String> unmappedPositions, boolean balanced) {
-    }
+    /**
+     * One position's share of a leaf account: its debit-positive balance, the rule side it matched,
+     * and the amount it adds as presented.
+     */
+    record Contribution(
+            String leafId,
+            String posId,
+            String accountId,
+            String posType,
+            String ruleSide,
+            BigDecimal balance,
+            BigDecimal presentedAmount,
+            String containerId,
+            String currency,
+            BigDecimal rate) {}
 
-    /** One position's share of a leaf account: its debit-positive balance, the rule side it matched, and the amount it adds as presented. */
-    record Contribution(String leafId, String posId, String accountId, String posType, String ruleSide,
-                        BigDecimal balance, BigDecimal presentedAmount) {
-    }
+    record Drilldown(
+            String balstruId,
+            String balaccId,
+            String name,
+            String nodeType,
+            String category,
+            LocalDate asOf,
+            BigDecimal amount,
+            List<Contribution> contributions) {}
 
-    record Drilldown(String balstruId, String balaccId, String name, String nodeType, String category, LocalDate asOf,
-                     BigDecimal amount, List<Contribution> contributions) {
-    }
-
-    private record Computation(Structure structure, List<Node> nodes, Map<String, BigDecimal> amounts,
-                               List<Contribution> contributions, List<String> unmapped) {
-    }
+    private record Computation(
+            Structure structure,
+            List<Node> nodes,
+            Map<String, BigDecimal> amounts,
+            List<Contribution> contributions,
+            List<String> unmapped,
+            Long snapshot,
+            List<Rule> rules) {}
 
     private final JdbcTemplate jdbc;
     private final RestClient accounting;
 
-    BalanceEngine(JdbcTemplate jdbc, RestClient accountingClient) {
+    private final tools.jackson.databind.json.JsonMapper json;
+
+    BalanceEngine(
+            JdbcTemplate jdbc,
+            RestClient accountingClient,
+            tools.jackson.databind.json.JsonMapper json) {
+        this.json = json;
         this.jdbc = jdbc;
         this.accounting = accountingClient;
     }
 
     Report generate(String balstruId, LocalDate asOf) {
-        Computation c = compute(balstruId, asOf);
+        return report(balstruId, asOf, compute(balstruId, asOf));
+    }
+
+    private Report report(String balstruId, LocalDate asOf, Computation c) {
         BigDecimal assets = BigDecimal.ZERO;
         BigDecimal liabilitiesAndPnl = BigDecimal.ZERO;
         List<Account> accounts = new ArrayList<>();
         for (Node n : c.nodes()) {
             BigDecimal amount = c.amounts().get(n.balaccId());
-            accounts.add(new Account(n.balaccId(), n.parentId(), n.name(), n.nodeType(), n.category(), amount));
+            accounts.add(
+                    new Account(
+                            n.balaccId(),
+                            n.parentId(),
+                            n.name(),
+                            n.nodeType(),
+                            n.category(),
+                            amount));
             if (n.parentId() == null) {
                 if ("ASSET".equals(n.category())) {
                     assets = assets.add(amount);
@@ -83,86 +132,298 @@ class BalanceEngine {
             }
         }
         boolean balanced = assets.compareTo(liabilitiesAndPnl) == 0 && c.unmapped().isEmpty();
-        return new Report(balstruId, c.structure().name(), c.structure().pkoCode(), c.structure().basis(), asOf,
-                accounts, assets, liabilitiesAndPnl, c.unmapped(), balanced);
+        return new Report(
+                balstruId,
+                c.structure().name(),
+                c.structure().pkoCode(),
+                c.structure().basis(),
+                asOf,
+                accounts,
+                assets,
+                liabilitiesAndPnl,
+                c.unmapped(),
+                balanced);
     }
 
-    /** The positions behind one account; for an OWNER node, the positions behind every leaf below it. */
+    /**
+     * The positions behind one account; for an OWNER node, the positions behind every leaf below
+     * it.
+     */
     Drilldown drilldown(String balstruId, String balaccId, LocalDate asOf) {
         Computation c = compute(balstruId, asOf);
-        Node node = c.nodes().stream().filter(n -> n.balaccId().equals(balaccId)).findFirst()
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown account %s in %s".formatted(balaccId, balstruId)));
-        List<Contribution> below = c.contributions().stream()
-                .filter(con -> isSameOrBelow(con.leafId(), balaccId, c.nodes()))
-                .toList();
-        return new Drilldown(balstruId, balaccId, node.name(), node.nodeType(), node.category(), asOf,
-                c.amounts().get(balaccId), below);
+        Node node =
+                c.nodes().stream()
+                        .filter(n -> n.balaccId().equals(balaccId))
+                        .findFirst()
+                        .orElseThrow(
+                                () ->
+                                        new ResponseStatusException(
+                                                HttpStatus.NOT_FOUND,
+                                                "Unknown account %s in %s"
+                                                        .formatted(balaccId, balstruId)));
+        List<Contribution> below =
+                c.contributions().stream()
+                        .filter(con -> isSameOrBelow(con.leafId(), balaccId, c.nodes()))
+                        .toList();
+        return new Drilldown(
+                balstruId,
+                balaccId,
+                node.name(),
+                node.nodeType(),
+                node.category(),
+                asOf,
+                c.amounts().get(balaccId),
+                below);
+    }
+
+    record Published(
+            long id,
+            long snapshotId,
+            Report report,
+            List<Contribution> contributions,
+            List<Rule> rules) {}
+
+    record Contents(Report report, List<Contribution> contributions, List<Rule> rules) {}
+
+    @org.springframework.transaction.annotation.Transactional(
+            isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public Published publish(String chart, LocalDate day) {
+        Computation c = compute(chart, day);
+        if (c.snapshot() == null)
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Closed cutoff required");
+        Report report = report(chart, day, c);
+        if (!report.balanced())
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Incomplete report");
+        var payload = json.writeValueAsString(new Contents(report, c.contributions(), c.rules()));
+        jdbc.update(
+                """
+                INSERT INTO frozen_report(balstru_id,snapshot_id,as_of,payload,actor)
+                VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING
+                """,
+                chart,
+                c.snapshot(),
+                day,
+                payload,
+                dev.replica.common.BookScope.actor());
+        long id =
+                jdbc.queryForObject(
+                        "SELECT report_id FROM frozen_report WHERE balstru_id=? AND snapshot_id=?",
+                        Long.class,
+                        chart,
+                        c.snapshot());
+        return published(chart, id);
+    }
+
+    Published published(String chart, long id) {
+        return jdbc
+                .query(
+                        "SELECT snapshot_id,payload FROM frozen_report WHERE report_id=? AND"
+                            + " balstru_id=?",
+                        (rs, i) -> {
+                            Contents c = json.readValue(rs.getString(2), Contents.class);
+                            return new Published(
+                                    id, rs.getLong(1), c.report(), c.contributions(), c.rules());
+                        },
+                        id,
+                        chart)
+                .stream()
+                .findFirst()
+                .orElseThrow(
+                        () ->
+                                new ResponseStatusException(
+                                        HttpStatus.NOT_FOUND, "Unknown publication"));
+    }
+
+    private void validateChart(Map<String, Node> nodes, List<Rule> rules) {
+        if (nodes.isEmpty() || rules.isEmpty()) throw invalidChart();
+        for (Node node : nodes.values()) {
+            var chain = new java.util.HashSet<String>();
+            Node current = node;
+            while (current.parentId() != null) {
+                if (!chain.add(current.balaccId())) throw invalidChart();
+                current = nodes.get(current.parentId());
+                if (current == null
+                        || !current.nodeType().equals("OWNER")
+                        || !current.category().equals(node.category())) throw invalidChart();
+            }
+        }
+        for (int i = 0; i < rules.size(); i++) {
+            Rule r = rules.get(i);
+            Node target = nodes.get(r.target());
+            if (target == null || !target.nodeType().equals("LEAF")) throw invalidChart();
+            for (Rule other : rules.subList(0, i)) {
+                if (r.posType().equals(other.posType())
+                        && (r.container() == null
+                                || other.container() == null
+                                || r.container().equals(other.container()))
+                        && (r.side().equals("ANY")
+                                || other.side().equals("ANY")
+                                || r.side().equals(other.side()))) throw invalidChart();
+            }
+        }
+    }
+
+    private ResponseStatusException invalidChart() {
+        return new ResponseStatusException(
+                HttpStatus.UNPROCESSABLE_CONTENT, "Invalid chart or overlapping rules");
     }
 
     private Computation compute(String balstruId, LocalDate asOf) {
-        Structure stru = jdbc.query("SELECT name, pko_code, balance_basis FROM balstru WHERE balstru_id = ?",
-                        (rs, i) -> new Structure(rs.getString(1), rs.getString(2), rs.getString(3)), balstruId)
-                .stream().findFirst()
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown balstru " + balstruId));
-        List<Node> nodes = jdbc.query("""
-                SELECT balacc_id, parent_id, name, node_type, category
-                FROM balacc WHERE balstru_id = ? ORDER BY balacc_id""",
-                (rs, i) -> new Node(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5)),
-                balstruId);
+        Structure stru =
+                jdbc
+                        .query(
+                                "SELECT name, pko_code, balance_basis FROM balstru WHERE balstru_id"
+                                        + " = ?",
+                                (rs, i) ->
+                                        new Structure(
+                                                rs.getString(1), rs.getString(2), rs.getString(3)),
+                                balstruId)
+                        .stream()
+                        .findFirst()
+                        .orElseThrow(
+                                () ->
+                                        new ResponseStatusException(
+                                                HttpStatus.NOT_FOUND,
+                                                "Unknown balstru " + balstruId));
+        List<Node> nodes =
+                jdbc.query(
+                        """
+                        SELECT balacc_id, parent_id, name, node_type, category
+                        FROM balacc WHERE balstru_id = ? ORDER BY balacc_id""",
+                        (rs, i) ->
+                                new Node(
+                                        rs.getString(1),
+                                        rs.getString(2),
+                                        rs.getString(3),
+                                        rs.getString(4),
+                                        rs.getString(5)),
+                        balstruId);
         Map<String, Node> nodeById = new HashMap<>();
         nodes.forEach(n -> nodeById.put(n.balaccId(), n));
-        List<Rule> rules = jdbc.query("""
-                SELECT pos_type, balance_side, target_balacc_id
-                FROM balstru_rule WHERE balstru_id = ? ORDER BY rule_id""",
-                (rs, i) -> new Rule(rs.getString(1), rs.getString(2), rs.getString(3)), balstruId);
-        List<PositionView> positions = accounting.get()
-                .uri(b -> positionsUri(b, stru.pkoCode(), asOf))
-                .retrieve()
-                .body(POSITIONS);
+        List<Rule> rules =
+                jdbc.query(
+                        """
+                        SELECT pos_type, balance_side, target_balacc_id, container_id
+                        FROM balstru_rule WHERE balstru_id = ? ORDER BY rule_id""",
+                        (rs, i) ->
+                                new Rule(
+                                        rs.getString(1),
+                                        rs.getString(2),
+                                        rs.getString(3),
+                                        rs.getString(4)),
+                        balstruId);
+        validateChart(nodeById, rules);
+        PositionBatch batch;
+        try {
+            batch =
+                    accounting
+                            .get()
+                            .uri(b -> positionsUri(b, stru.pkoCode(), asOf))
+                            .retrieve()
+                            .body(PositionBatch.class);
+        } catch (RestClientResponseException e) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_GATEWAY, "Position batch unavailable for " + stru.pkoCode(), e);
+        }
+        if (batch == null
+                || !dev.replica.common.BookScope.scope().equals(batch.scope())
+                || !stru.pkoCode().equals(batch.pko())
+                || batch.date() == null
+                || asOf != null && !asOf.equals(batch.date())
+                || batch.count() != batch.positions().size()) {
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Incomplete position batch");
+        }
+        List<PositionView> positions = batch.positions();
+        var controls = new HashMap<String, Totals>();
+        var seen = new java.util.HashSet<String>();
+        for (var p : positions) {
+            if (!seen.add(p.posId()) || !batch.pko().equals(p.pkoCode())) {
+                throw new ResponseStatusException(
+                        HttpStatus.BAD_GATEWAY, "Duplicate or misrouted position");
+            }
+            controls.merge(
+                    p.asset(),
+                    new Totals(p.contractualBalance().abs(), p.actualBalance().abs()),
+                    (a, b) ->
+                            new Totals(
+                                    a.contractual().add(b.contractual()),
+                                    a.actual().add(b.actual())));
+        }
+        if (!controls.equals(batch.controls()))
+            throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Control totals differ");
 
         List<Contribution> contributions = new ArrayList<>();
         List<String> unmapped = new ArrayList<>();
         for (PositionView p : positions) {
             if (p.assetKind() == null) {
-                throw new IllegalStateException("accounting-service sent no assetKind for " + p.posId());
+                throw new IllegalStateException(
+                        "accounting-service sent no assetKind for " + p.posId());
             }
             if ("SECURITY".equals(p.assetKind())) {
                 continue;
             }
-            BigDecimal balance = "CONTRACTUAL".equals(stru.basis()) ? p.contractualBalance() : p.actualBalance();
+            BigDecimal balance =
+                    "CONTRACTUAL".equals(stru.basis()) ? p.contractualBalance() : p.actualBalance();
             if (balance.signum() == 0) {
                 continue;
             }
-            Optional<Rule> rule = rules.stream()
-                    .filter(r -> r.posType().equals(p.posType()) && matchesSide(r.side(), balance))
-                    .findFirst();
-            if (rule.isEmpty()) {
+            List<Rule> matches =
+                    rules.stream()
+                            .filter(
+                                    r ->
+                                            r.posType().equals(p.posType())
+                                                    && matchesSide(r.side(), balance))
+                            .filter(
+                                    r ->
+                                            r.container() == null
+                                                    || r.container().equals(p.containerId()))
+                            .toList();
+            if (matches.size() != 1
+                    || !"LEAF".equals(nodeById.get(matches.getFirst().target()).nodeType())) {
                 unmapped.add(p.posId());
                 continue;
             }
-            Node leaf = nodeById.get(rule.get().target());
-            BigDecimal presented = "ASSET".equals(leaf.category()) ? balance : balance.negate();
-            contributions.add(new Contribution(leaf.balaccId(), p.posId(), p.accountId(), p.posType(), rule.get().side(),
-                    balance.setScale(2), presented.setScale(2)));
+            Node leaf = nodeById.get(matches.getFirst().target());
+            BigDecimal rate = batch.usdRates().get(p.asset());
+            if (rate == null || rate.signum() <= 0)
+                throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "Missing FX rate");
+            BigDecimal usd = balance.multiply(rate).setScale(2, java.math.RoundingMode.HALF_EVEN);
+            BigDecimal presented = "ASSET".equals(leaf.category()) ? usd : usd.negate();
+            contributions.add(
+                    new Contribution(
+                            leaf.balaccId(),
+                            p.posId(),
+                            p.accountId(),
+                            p.posType(),
+                            matches.getFirst().side(),
+                            balance,
+                            presented,
+                            p.containerId(),
+                            p.asset(),
+                            rate));
         }
 
         Map<String, BigDecimal> amounts = new HashMap<>();
         for (Node n : nodes) {
             if ("LEAF".equals(n.nodeType())) {
-                amounts.put(n.balaccId(), contributions.stream()
-                        .filter(con -> con.leafId().equals(n.balaccId()))
-                        .map(Contribution::presentedAmount)
-                        .reduce(BigDecimal.ZERO, BigDecimal::add).setScale(2));
+                amounts.put(
+                        n.balaccId(),
+                        contributions.stream()
+                                .filter(con -> con.leafId().equals(n.balaccId()))
+                                .map(Contribution::presentedAmount)
+                                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                                .setScale(2));
             }
         }
         for (Node n : nodes) {
             rollup(n, nodes, amounts);
         }
-        return new Computation(stru, nodes, amounts, contributions, unmapped);
+        return new Computation(
+                stru, nodes, amounts, contributions, unmapped, batch.closedSnapshot(), rules);
     }
 
     private static URI positionsUri(UriBuilder b, String pko, LocalDate asOf) {
-        b.path("/positions").queryParam("pko", pko);
+        b.path("/positions/batch").queryParam("pko", pko);
         if (asOf != null) {
             b.queryParam("asOf", asOf);
         }
@@ -175,7 +436,12 @@ class BalanceEngine {
                 return true;
             }
             String current = id;
-            id = nodes.stream().filter(n -> n.balaccId().equals(current)).findFirst().map(Node::parentId).orElse(null);
+            id =
+                    nodes.stream()
+                            .filter(n -> n.balaccId().equals(current))
+                            .findFirst()
+                            .map(Node::parentId)
+                            .orElse(null);
         }
         return false;
     }
@@ -193,11 +459,12 @@ class BalanceEngine {
         if (known != null) {
             return known;
         }
-        BigDecimal total = nodes.stream()
-                .filter(child -> node.balaccId().equals(child.parentId()))
-                .map(child -> rollup(child, nodes, amounts))
-                .reduce(BigDecimal.ZERO, BigDecimal::add)
-                .setScale(2);
+        BigDecimal total =
+                nodes.stream()
+                        .filter(child -> node.balaccId().equals(child.parentId()))
+                        .map(child -> rollup(child, nodes, amounts))
+                        .reduce(BigDecimal.ZERO, BigDecimal::add)
+                        .setScale(2);
         amounts.put(node.balaccId(), total);
         return total;
     }

@@ -1,7 +1,15 @@
 package dev.replica.accounting;
 
+import dev.replica.accounting.PositionKeeper.Movement;
 import dev.replica.common.BookingRequest;
 import dev.replica.common.BookingResult;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.LocalDate;
@@ -10,117 +18,186 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
-import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Multi-PKO Book Engine with position keeping in the same transaction boundary.
  *
- * <p>Position keeping is a module boundary of this project, not a separate engine of the
- * reference platform; positions are updated in the same transaction as the journal.
+ * <p>Position keeping is a module boundary of this project, not a separate engine of the reference
+ * platform; positions are updated in the same transaction as the journal.
  *
- * <p>Sign convention: every delta is debit-positive (DR = +amount, CR = -amount), so each
- * (refId, PKO, eventStatus) batch must net to zero on both the contractual and the actual basis.
- * Idempotency: a batch is claimed in {@code booking_batch} before posting; a replay finds the
- * claim and posts nothing.
+ * <p>Sign convention: every delta is debit-positive (DR = +amount, CR = -amount), so each (refId,
+ * PKO, eventStatus) batch must net to zero on both the contractual and the actual basis.
+ * OrderLedger verifies the payload before claiming each event.
  */
 @Service
 public class BookEngine {
 
     static final String REVERSED = "REVERSED";
-    private static final String CLIENT_ROLE = "CLIENT_ACC";
-    private static final String CLIENT_POS_TYPE = "CLIENT_CASH";
-    /** Single-currency replica: every cash leg is in USD. */
-    static final String CASH_ASSET = "USD";
-    private static final String CLIENT_DEPOT_ROLE = "CLIENT_DEPOT";
-    /** Depot and security ids: upper case, no separators that could collide inside a generated pos_id. */
-    private static final Pattern ID_PATTERN = Pattern.compile("[A-Z0-9][A-Z0-9_.-]*");
-    /** Roles whose positions hold securities, and the position type each opens. */
-    private static final Map<String, String> SECURITY_ROLES = Map.of(
-            CLIENT_DEPOT_ROLE, "CLIENT_SECURITIES",
-            "CUSTODIAN_DEPOT", "CUSTODY_SECURITIES");
-    /** NUMERIC(19, 2) holds at most 17 integer digits. */
+
+    /** NUMERIC(29, 12) holds at most 17 integer digits. */
     private static final BigDecimal MAX_AMOUNT = new BigDecimal("1E17");
-    /** Earliest accepted booking date; also keeps dates inside what Postgres DATE and pgjdbc round-trip exactly. */
+
+    /**
+     * Earliest accepted booking date; also keeps dates inside what Postgres DATE and pgjdbc
+     * round-trip exactly.
+     */
     private static final LocalDate MIN_BOOKING_DATE = LocalDate.of(2000, 1, 1);
 
     private final JdbcTemplate jdbc;
     private final Clock businessClock;
 
-    public BookEngine(JdbcTemplate jdbc, Clock businessClock) {
+    private final TradeCharges charges;
+    private final OrderLedger orders;
+    private final PositionKeeper keeper;
+    private final CostLedger costs;
+
+    public BookEngine(
+            JdbcTemplate jdbc,
+            Clock businessClock,
+            TradeCharges charges,
+            OrderLedger orders,
+            PositionKeeper keeper,
+            CostLedger costs) {
         this.jdbc = jdbc;
         this.businessClock = businessClock;
+        this.orders = orders;
+        this.charges = charges;
+        this.keeper = keeper;
+        this.costs = costs;
     }
 
-    private record Rule(String bookKind, String targetRole, String side, boolean affectsContractual, boolean affectsActual) {
-    }
+    private record Rule(
+            String bookKind,
+            String targetRole,
+            String account,
+            String side,
+            boolean affectsContractual,
+            boolean affectsActual) {}
 
-    private record Line(String posId, String asset, String bookKind, BigDecimal contractualDelta, BigDecimal actualDelta,
-                        Long stornoOf) {
-    }
-
-    private record Target(String posId, String asset) {
-    }
+    private record Line(
+            String posId,
+            String asset,
+            String bookKind,
+            BigDecimal contractualDelta,
+            BigDecimal actualDelta,
+            Long stornoOf) {}
 
     @Transactional
     public BookingResult book(BookingRequest req) {
         validate(req);
-        // One booking per order at a time, so a posting and a Storno of the same order cannot interleave.
+        if (REVERSED.equals(req.eventStatus())) dev.replica.common.BookScope.control();
+        if (req.refId().startsWith("SYS/")) throw rejected("Reserved reference");
+        // One booking per order at a time, so a posting and a Storno of the same order cannot
+        // interleave.
         jdbc.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", req.refId());
-        // Read the business date after the lock, so lock order and date order agree around midnight.
+        // Read the business date after the lock, so lock order and date order agree around
+        // midnight.
         LocalDate today = LocalDate.now(businessClock);
         LocalDate bookingDate = req.bookingDate() == null ? today : req.bookingDate();
         if (bookingDate.isAfter(today) || bookingDate.isBefore(MIN_BOOKING_DATE)) {
-            throw rejected("bookingDate %s must be between %s and today (%s)".formatted(bookingDate, MIN_BOOKING_DATE, today));
+            throw rejected(
+                    "bookingDate %s must be between %s and today (%s)"
+                            .formatted(bookingDate, MIN_BOOKING_DATE, today));
         }
-        Map<String, List<Long>> posted = REVERSED.equals(req.eventStatus())
-                ? storno(req.refId(), bookingDate)
-                : post(req, bookingDate);
+        req = charges.price(req, bookingDate);
+        String key = orders.register(req, bookingDate);
+        if (key == null) return new BookingResult(req.refId(), req.eventStatus(), Map.of());
+        // Period freezes take the exclusive counterpart of this transaction lock.
+        jdbc.queryForList("SELECT pg_advisory_xact_lock_shared(9182,1)");
+        if (REVERSED.equals(req.eventStatus())
+                && jdbc.queryForObject(
+                        """
+                        SELECT EXISTS (SELECT FROM active_posting m JOIN cash_plan p USING(plan_id)
+                                       WHERE p.trade_ref=?)
+                        """,
+                        Boolean.class,
+                        req.refId())) throw rejected("Reopen the deferred charge first");
+        if (req.bizType().startsWith("SEC_")) {
+            costs.lockHolding(key);
+        }
+        Map<String, List<Long>> posted =
+                REVERSED.equals(req.eventStatus())
+                        ? storno(req.refId(), bookingDate, key)
+                        : post(req, bookingDate, key);
+        if (posted.isEmpty()) throw rejected("No original lines to reverse");
+        if (req.bizType().startsWith("SEC_")) costs.verify(key);
+        if (req.valueDate() != null
+                && req.valueDate().isBefore(bookingDate)
+                && jdbc.queryForObject(
+                        """
+                        SELECT EXISTS(SELECT FROM value_movement v JOIN booking_tx t USING(tx_id)
+                        JOIN active_posting p ON p.source_pos=v.pos_id
+                        WHERE t.event_key=? AND p.kind='INTEREST' AND p.end_day>=v.effective)
+                        """,
+                        Boolean.class,
+                        key)) throw rejected("Value date crosses settled interest");
         return new BookingResult(req.refId(), req.eventStatus(), posted);
     }
 
-    private Map<String, List<Long>> post(BookingRequest req, LocalDate bookingDate) {
-        List<String> pkos = jdbc.queryForList(
-                "SELECT pko_code FROM pko_routing WHERE biz_type = ? AND event_status = ? ORDER BY pko_code",
-                String.class, req.bizType(), req.eventStatus());
+    private Map<String, List<Long>> post(BookingRequest req, LocalDate bookingDate, String key) {
+        List<String> pkos =
+                jdbc.queryForList(
+                        "SELECT DISTINCT pko_code FROM order_rule WHERE ref_id = ? AND event_status"
+                                + " = ? ORDER BY pko_code",
+                        String.class,
+                        req.refId(),
+                        req.eventStatus());
         if (pkos.isEmpty()) {
-            throw rejected("No PKO routing for (%s, %s)".formatted(req.bizType(), req.eventStatus()));
+            throw rejected(
+                    "No PKO routing for (%s, %s)".formatted(req.bizType(), req.eventStatus()));
         }
-        // A reversed order is closed: anything booked now would never be reversed.
-        if (jdbc.queryForObject("SELECT EXISTS (SELECT 1 FROM booking_batch WHERE ref_id = ? AND event_status = ?)",
-                Boolean.class, req.refId(), REVERSED)) {
-            throw rejected("Order %s is already reversed".formatted(req.refId()));
-        }
-        List<String> missing = jdbc.queryForList(
-                        "SELECT book_kind FROM required_book_kind WHERE biz_type = ? ORDER BY book_kind", String.class, req.bizType())
-                .stream().filter(kind -> !req.amounts().containsKey(kind)).toList();
+        List<String> missing =
+                jdbc
+                        .queryForList(
+                                "SELECT book_kind FROM order_required WHERE ref_id = ? ORDER"
+                                        + " BY book_kind",
+                                String.class,
+                                req.refId())
+                        .stream()
+                        .filter(kind -> !req.amounts().containsKey(kind))
+                        .toList();
         if (!missing.isEmpty()) {
             throw rejected("%s requires book kind(s) %s".formatted(req.bizType(), missing));
         }
         Map<String, List<Long>> posted = new LinkedHashMap<>();
         for (String pko : pkos) {
-            if (!claimBatch(req.refId(), pko, req.eventStatus())) {
-                continue;
-            }
-            List<Rule> rules = jdbc.query("""
-                    SELECT book_kind, target_role, side, affects_contractual, affects_actual
-                    FROM booking_rule
-                    WHERE pko_code = ? AND biz_type = ? AND event_status = ?
-                    ORDER BY rule_id""",
-                    (rs, i) -> new Rule(rs.getString(1), rs.getString(2), rs.getString(3), rs.getBoolean(4), rs.getBoolean(5)),
-                    pko, req.bizType(), req.eventStatus());
+            claimBatch(req.refId(), pko, req.eventStatus(), key, bookingDate);
+            List<Movement> cash = new ArrayList<>();
+            List<Rule> rules =
+                    jdbc.query(
+                            """
+                            SELECT book_kind, target_role, target_account, side, affects_contractual, affects_actual
+                            FROM order_rule
+                            WHERE pko_code = ? AND ref_id = ? AND event_status = ?
+                            ORDER BY rule_id""",
+                            (rs, i) ->
+                                    new Rule(
+                                            rs.getString(1),
+                                            rs.getString(2),
+                                            rs.getString(3),
+                                            rs.getString(4),
+                                            rs.getBoolean(5),
+                                            rs.getBoolean(6)),
+                            pko,
+                            req.refId(),
+                            req.eventStatus());
             if (rules.isEmpty()) {
-                throw rejected("No booking rules for (%s, %s, %s)".formatted(pko, req.bizType(), req.eventStatus()));
+                throw rejected(
+                        "No booking rules for (%s, %s, %s)"
+                                .formatted(pko, req.bizType(), req.eventStatus()));
             }
-            List<String> unknownKinds = req.amounts().keySet().stream()
-                    .filter(kind -> rules.stream().noneMatch(r -> r.bookKind().equals(kind)))
-                    .sorted().toList();
+            List<String> unknownKinds =
+                    req.amounts().keySet().stream()
+                            .filter(
+                                    kind ->
+                                            rules.stream()
+                                                    .noneMatch(r -> r.bookKind().equals(kind)))
+                            .sorted()
+                            .toList();
             if (!unknownKinds.isEmpty()) {
-                throw rejected("No %s rule for book kind(s) %s in %s".formatted(req.bizType(), unknownKinds, pko));
+                throw rejected(
+                        "No %s rule for book kind(s) %s in %s"
+                                .formatted(req.bizType(), unknownKinds, pko));
             }
             List<Line> lines = new ArrayList<>();
             for (Rule rule : rules) {
@@ -129,191 +206,525 @@ public class BookEngine {
                     continue;
                 }
                 BigDecimal signed = "DR".equals(rule.side()) ? amount : amount.negate();
-                Target target = resolvePosition(rule.targetRole(), req, pko);
-                lines.add(new Line(
-                        target.posId(),
-                        target.asset(),
-                        rule.bookKind(),
-                        rule.affectsContractual() ? signed : BigDecimal.ZERO,
-                        rule.affectsActual() ? signed : BigDecimal.ZERO,
-                        null));
+                var target =
+                        keeper.resolve(
+                                rule.targetRole(),
+                                rule.account(),
+                                rule.bookKind(),
+                                req,
+                                pko,
+                                bookingDate);
+                if (target.clientCash()) {
+                    cash.add(
+                            new Movement(
+                                    target.posId(),
+                                    target.asset(),
+                                    rule.bookKind(),
+                                    rule.affectsContractual() ? signed : BigDecimal.ZERO,
+                                    rule.affectsActual() ? signed : BigDecimal.ZERO));
+                }
+                lines.add(
+                        new Line(
+                                target.posId(),
+                                target.asset(),
+                                rule.bookKind(),
+                                rule.affectsContractual() ? signed : BigDecimal.ZERO,
+                                rule.affectsActual() ? signed : BigDecimal.ZERO,
+                                null));
             }
             if (lines.isEmpty()) {
-                throw rejected("Nothing to book for (%s, %s) in %s".formatted(req.bizType(), req.eventStatus(), pko));
+                throw rejected(
+                        "Nothing to book for (%s, %s) in %s"
+                                .formatted(req.bizType(), req.eventStatus(), pko));
             }
-            posted.put(pko, append(req.refId(), pko, req.eventStatus(), bookingDate, lines));
+            if (cash.isEmpty()) throw rejected("Missing client cash movement");
+            keeper.net(key, pko, cash);
+            posted.put(pko, append(req.refId(), pko, req.eventStatus(), bookingDate, lines, key));
         }
         return posted;
     }
 
     /** Mirrors every not-yet-reversed line of refId, across all PKOs, in this one transaction. */
-    private Map<String, List<Long>> storno(String refId, LocalDate bookingDate) {
+    private Map<String, List<Long>> storno(String refId, LocalDate bookingDate, String key) {
         Map<String, List<Line>> mirrorsByPko = new LinkedHashMap<>();
-        jdbc.query("""
+        jdbc.query(
+                """
                 SELECT t.tx_id, t.pko_code, t.pos_id, p.asset, t.book_kind, t.contractual_delta, t.actual_delta
                 FROM booking_tx t JOIN position p ON p.pos_id = t.pos_id
                 WHERE t.ref_id = ? AND t.storno_of IS NULL
                   AND NOT EXISTS (SELECT 1 FROM booking_tx s WHERE s.storno_of = t.tx_id)
                 ORDER BY t.pko_code, t.tx_id""",
                 rs -> {
-                    mirrorsByPko.computeIfAbsent(rs.getString(2), k -> new ArrayList<>()).add(new Line(
-                            rs.getString(3), rs.getString(4), rs.getString(5),
-                            rs.getBigDecimal(6).negate(), rs.getBigDecimal(7).negate(), rs.getLong(1)));
+                    mirrorsByPko
+                            .computeIfAbsent(rs.getString(2), k -> new ArrayList<>())
+                            .add(
+                                    new Line(
+                                            rs.getString(3),
+                                            rs.getString(4),
+                                            rs.getString(5),
+                                            rs.getBigDecimal(6).negate(),
+                                            rs.getBigDecimal(7).negate(),
+                                            rs.getLong(1)));
                 },
                 refId);
         Map<String, List<Long>> posted = new LinkedHashMap<>();
-        mirrorsByPko.forEach((pko, mirrors) -> {
-            if (claimBatch(refId, pko, REVERSED)) {
-                posted.put(pko, append(refId, pko, REVERSED, bookingDate, mirrors));
-            }
-        });
+        mirrorsByPko.forEach(
+                (pko, mirrors) -> {
+                    claimBatch(refId, pko, REVERSED, key, bookingDate);
+                    jdbc.update(
+                            """
+                            INSERT INTO position_net
+                            SELECT ?,n.pko_code,n.pos_id,n.asset,n.book_kind,-sum(n.contractual_delta),-sum(n.actual_delta)
+                            FROM position_net n JOIN booking_event e USING(event_key)
+                            WHERE e.ref_id=? AND n.pko_code=? GROUP BY n.pko_code,n.pos_id,n.asset,n.book_kind
+                            """,
+                            key,
+                            refId,
+                            pko);
+                    posted.put(pko, append(refId, pko, REVERSED, bookingDate, mirrors, key));
+                });
         return posted;
     }
 
-    /** True if this call claimed the batch; false if it was already booked. */
-    private boolean claimBatch(String refId, String pko, String eventStatus) {
-        return jdbc.update("""
-                INSERT INTO booking_batch (ref_id, pko_code, event_status) VALUES (?, ?, ?)
-                ON CONFLICT DO NOTHING""", refId, pko, eventStatus) == 1;
+    private void claimBatch(String ref, String pko, String status, String key, LocalDate date) {
+        if (jdbc.queryForObject(
+                "SELECT EXISTS(SELECT FROM active_snapshot WHERE pko_code=? AND as_of>=?)",
+                Boolean.class,
+                pko,
+                date)) throw rejected("Position period already frozen");
+        jdbc.update(
+                "INSERT INTO booking_batch(ref_id,pko_code,event_status,event_key) VALUES(?,?,?,?)",
+                ref,
+                pko,
+                status,
+                key);
     }
 
-    private List<Long> append(String refId, String pko, String eventStatus, LocalDate bookingDate, List<Line> lines) {
-        // Journal dates of one order never go backwards, so as-of-date views replay it in a meaningful order.
-        LocalDate latest = jdbc.queryForObject("SELECT max(booking_date) FROM booking_tx WHERE ref_id = ?", LocalDate.class, refId);
+    private List<Long> append(
+            String refId,
+            String pko,
+            String eventStatus,
+            LocalDate bookingDate,
+            List<Line> lines,
+            String key) {
+        // Journal dates of one order never go backwards, so as-of-date views replay it in a
+        // meaningful order.
+        LocalDate latest =
+                jdbc.queryForObject(
+                        "SELECT max(booking_date) FROM booking_tx WHERE ref_id = ?",
+                        LocalDate.class,
+                        refId);
         if (latest != null && bookingDate.isBefore(latest)) {
-            throw rejected("bookingDate %s is before %s, the latest booking of %s".formatted(bookingDate, latest, refId));
+            throw rejected(
+                    "bookingDate %s is before %s, the latest booking of %s"
+                            .formatted(bookingDate, latest, refId));
         }
-        // Debits equal credits per asset: USD lines net to zero, and each security's quantities net to zero.
+        // Debits equal credits per asset: each currency must net to zero, and each security's
+        // quantities net to zero.
         Map<String, BigDecimal[]> netByAsset = new TreeMap<>();
         for (Line line : lines) {
-            BigDecimal[] net = netByAsset.computeIfAbsent(line.asset(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
+            BigDecimal[] net =
+                    netByAsset.computeIfAbsent(
+                            line.asset(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
             net[0] = net[0].add(line.contractualDelta());
             net[1] = net[1].add(line.actualDelta());
         }
-        netByAsset.forEach((asset, net) -> {
-            if (net[0].signum() != 0 || net[1].signum() != 0) {
-                throw rejected("Unbalanced booking for (%s, %s, %s) in %s: contractual net %s, actual net %s"
-                        .formatted(refId, pko, eventStatus, asset, net[0], net[1]));
-            }
-        });
+        netByAsset.forEach(
+                (asset, net) -> {
+                    if (net[0].signum() != 0 || net[1].signum() != 0) {
+                        throw rejected(
+                                "Unbalanced booking for (%s, %s, %s) in %s: contractual net %s, actual net %s"
+                                        .formatted(refId, pko, eventStatus, asset, net[0], net[1]));
+                    }
+                });
         List<Long> txIds = new ArrayList<>();
-        // TreeMap: positions are always locked in pos_id order, so concurrent bookings cannot deadlock.
+        // TreeMap: apply deltas in stable position order within a batch.
         Map<String, BigDecimal[]> netByPosition = new TreeMap<>();
         for (Line line : lines) {
-            txIds.add(jdbc.queryForObject("""
-                    INSERT INTO booking_tx (ref_id, pko_code, event_status, pos_id, book_kind, booking_date,
-                                            contractual_delta, actual_delta, storno_of)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    RETURNING tx_id""", Long.class,
-                    refId, pko, eventStatus, line.posId(), line.bookKind(), bookingDate,
-                    line.contractualDelta(), line.actualDelta(), line.stornoOf()));
-            BigDecimal[] net = netByPosition.computeIfAbsent(line.posId(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
+            txIds.add(
+                    jdbc.queryForObject(
+                            """
+                            INSERT INTO booking_tx (ref_id, pko_code, event_status, pos_id, book_kind, booking_date,
+                                                    contractual_delta, actual_delta, storno_of, event_key)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            RETURNING tx_id""",
+                            Long.class,
+                            refId,
+                            pko,
+                            eventStatus,
+                            line.posId(),
+                            line.bookKind(),
+                            bookingDate,
+                            line.contractualDelta(),
+                            line.actualDelta(),
+                            line.stornoOf(),
+                            key));
+            BigDecimal[] net =
+                    netByPosition.computeIfAbsent(
+                            line.posId(), k -> new BigDecimal[] {BigDecimal.ZERO, BigDecimal.ZERO});
             net[0] = net[0].add(line.contractualDelta());
             net[1] = net[1].add(line.actualDelta());
         }
-        netByPosition.forEach((posId, net) -> jdbc.update("""
-                UPDATE position
-                SET contractual_balance = contractual_balance + ?, actual_balance = actual_balance + ?,
-                    version = version + 1
-                WHERE pos_id = ?""", net[0], net[1], posId));
+        // Post exactly one client movement per asset. The component lines remain available for
+        // drilldown.
+        jdbc.query(
+                """
+                SELECT pos_id,-contractual_delta,-actual_delta FROM position_net
+                WHERE event_key=? AND pko_code=? AND book_kind='SWEEP'
+                """,
+                rs -> {
+                    String pos = rs.getString(1);
+                    var expected = netByPosition.get(pos);
+                    BigDecimal contractual = rs.getBigDecimal(2);
+                    BigDecimal actual = rs.getBigDecimal(3);
+                    if (expected == null
+                            || expected[0].compareTo(contractual) != 0
+                            || expected[1].compareTo(actual) != 0) {
+                        throw rejected("Net sweep differs from journal for " + pos);
+                    }
+                    netByPosition.put(pos, new BigDecimal[] {contractual, actual});
+                },
+                key,
+                pko);
+        netByPosition.forEach((id, net) -> keeper.apply(id, net[0], net[1]));
         return txIds;
     }
 
-    private Target resolvePosition(String role, BookingRequest req, String pko) {
-        String securityPosType = SECURITY_ROLES.get(role);
-        if (securityPosType != null) {
-            return securityPosition(role, securityPosType, req, pko);
-        }
-        boolean clientRole = CLIENT_ROLE.equals(role);
-        String accountId = clientRole ? req.clientAccountId() : systemAccount(role);
-        String posId = jdbc.query("SELECT pos_id, pos_type FROM position WHERE account_id = ? AND asset = ? AND pko_code = ?",
-                        (rs, i) -> {
-                            if (clientRole && !CLIENT_POS_TYPE.equals(rs.getString(2))) {
-                                throw rejected("Account %s is not a client account".formatted(accountId));
-                            }
-                            assertSameAsEarlier(req.refId(), rs.getString(2), accountId, CASH_ASSET);
-                            return rs.getString(1);
-                        },
-                        accountId, CASH_ASSET, pko)
-                .stream().findFirst()
-                .orElseThrow(() -> rejected("No position for account %s in %s".formatted(accountId, pko)));
-        return new Target(posId, CASH_ASSET);
+    // Only the bank's FX clearing exposure is reclassified. Other cash positions
+    // already flow into the GL at their closing rate. Do not translate them twice.
+    String adjustFx(String pko, LocalDate day, BigDecimal contract, BigDecimal actual) {
+        String key = java.util.UUID.randomUUID().toString();
+        String ref = "SYS/FX/" + key;
+        String clearing = internalPosition(pko, "FX_CLEARING");
+        String pnl = internalPosition(pko, "FX_PNL");
+        jdbc.update(
+                """
+                INSERT INTO booking_event(event_key,ref_id,event_status,source,event_version,payload_hash,
+                    biz_type,client_account_id,currency,booking_date,actor)
+                VALUES(?,?,'REVALUED','INTERNAL',1,?,'FX_REVALUATION','ACC_FX','USD',?,?)
+                """,
+                key,
+                ref,
+                OrderLedger.hash(pko, day, contract, actual),
+                day,
+                dev.replica.common.BookScope.actor());
+        claimBatch(ref, pko, "REVALUED", key, day);
+        append(
+                ref,
+                pko,
+                "REVALUED",
+                day,
+                List.of(
+                        new Line(
+                                clearing,
+                                "USD",
+                                "FX_REVALUATION",
+                                contract.negate(),
+                                actual.negate(),
+                                null),
+                        new Line(pnl, "USD", "FX_REVALUATION", contract, actual, null)),
+                key);
+        return key;
+    }
+
+    private String internalPosition(String pko, String type) {
+        return jdbc.queryForObject(
+                "SELECT pos_id FROM position WHERE pko_code=? AND pos_type=? AND asset='USD'",
+                String.class,
+                pko,
+                type);
     }
 
     /**
-     * Securities positions open on their first booking, one per (depot, security, PKO). They are custody
-     * holdings in quantities; an existing position of another type (e.g. a cash account) is never reused.
+     * Reuse the same per-asset checks, append-only journal and balance updates as trade booking.
      */
-    private Target securityPosition(String role, String posType, BookingRequest req, String pko) {
-        boolean clientDepot = CLIENT_DEPOT_ROLE.equals(role);
-        if (isBlank(req.assetId()) || (clientDepot && isBlank(req.depotId()))) {
-            throw rejected("depotId and assetId are required to book securities");
+    String postPeriod(String pko, LocalDate day, PeriodPostings.Entry entry) {
+        String key = java.util.UUID.randomUUID().toString();
+        String ref = "SYS/PERIOD/" + key;
+        String account =
+                jdbc.queryForObject(
+                        """
+                        SELECT a.account_id FROM position a JOIN position b USING(pko_code,asset)
+                        WHERE a.pos_id=? AND b.pos_id=? AND a.pko_code=? AND a.asset=?
+                        """,
+                        String.class,
+                        entry.source(),
+                        entry.destination(),
+                        pko,
+                        entry.asset());
+        jdbc.update(
+                """
+                INSERT INTO booking_event(event_key,ref_id,event_status,source,event_version,payload_hash,
+                    biz_type,client_account_id,currency,booking_date,value_date,actor)
+                VALUES(?,?,'POSTED','INTERNAL',1,?,?,?,?,?,?,?)
+                """,
+                key,
+                ref,
+                OrderLedger.hash(pko, day, entry),
+                entry.kind(),
+                account,
+                entry.asset(),
+                day,
+                entry.end(),
+                dev.replica.common.BookScope.actor());
+        claimBatch(ref, pko, "POSTED", key, day);
+        var lines =
+                List.of(
+                        new Line(
+                                entry.source(),
+                                entry.asset(),
+                                entry.kind(),
+                                entry.contractual(),
+                                entry.actual(),
+                                null),
+                        new Line(
+                                entry.destination(),
+                                entry.asset(),
+                                entry.kind(),
+                                entry.contractual().negate(),
+                                entry.actual().negate(),
+                                null));
+        if (!entry.kind().equals("YEAR_END")) {
+            keeper.net(
+                    key,
+                    pko,
+                    List.of(
+                            new Movement(
+                                    entry.source(),
+                                    entry.asset(),
+                                    entry.kind(),
+                                    entry.contractual(),
+                                    entry.actual())));
         }
-        if (!ID_PATTERN.matcher(req.assetId()).matches() || CASH_ASSET.equals(req.assetId())) {
-            throw rejected("assetId %s is not a security id".formatted(req.assetId()));
-        }
-        String depotId = clientDepot ? req.depotId() : systemAccount(role);
-        if (clientDepot && (!ID_PATTERN.matcher(depotId).matches() || jdbc.queryForObject("""
-                SELECT EXISTS (SELECT 1 FROM system_account WHERE account_id = ?)
-                    OR EXISTS (SELECT 1 FROM position WHERE account_id = ? AND asset_kind = 'CASH')""",
-                Boolean.class, depotId, depotId))) {
-            throw rejected("%s is not a client depot".formatted(depotId));
-        }
-        assertSameAsEarlier(req.refId(), posType, depotId, req.assetId());
-        jdbc.update("""
-                INSERT INTO position (pos_id, account_id, pko_code, pos_type, asset, asset_kind)
-                VALUES (?, ?, ?, ?, ?, 'SECURITY')
-                ON CONFLICT DO NOTHING""",
-                pko + "/" + depotId + "/" + req.assetId(), depotId, pko, posType, req.assetId());
-        return jdbc.query("SELECT pos_id, pos_type FROM position WHERE account_id = ? AND asset = ? AND pko_code = ?",
-                        (rs, i) -> {
-                            if (!posType.equals(rs.getString(2))) {
-                                throw rejected("Account %s holds %s as %s, not %s".formatted(depotId, req.assetId(), rs.getString(2), posType));
-                            }
-                            return new Target(rs.getString(1), req.assetId());
-                        },
-                        depotId, req.assetId(), pko)
-                .stream().findFirst()
-                .orElseThrow(() -> rejected("Cannot open %s position for %s in %s".formatted(req.assetId(), depotId, pko)));
+        append(ref, pko, "POSTED", day, lines, key);
+        return key;
     }
 
-    /**
-     * Every booking of one order hits the same account and asset per position type as its earlier bookings,
-     * so a settlement cannot land on another client, depot or security than its trade date.
-     */
-    private void assertSameAsEarlier(String refId, String posType, String accountId, String asset) {
-        jdbc.query("""
-                SELECT DISTINCT p.account_id, p.asset
-                FROM booking_tx t JOIN position p ON p.pos_id = t.pos_id
-                WHERE t.ref_id = ? AND p.pos_type = ?""",
-                rs -> {
-                    if (!accountId.equals(rs.getString(1)) || !asset.equals(rs.getString(2))) {
-                        throw rejected("Order %s booked %s on %s/%s before, not on %s/%s".formatted(
-                                refId, posType, rs.getString(1), rs.getString(2), accountId, asset));
-                    }
-                },
-                refId, posType);
+    void undoPeriod(String key, LocalDate date) {
+        String ref =
+                jdbc.queryForObject(
+                        "SELECT ref_id FROM booking_event WHERE event_key=? AND source='INTERNAL'",
+                        String.class,
+                        key);
+        String reverseKey = java.util.UUID.randomUUID().toString();
+        jdbc.update(
+                """
+                INSERT INTO booking_event(event_key,ref_id,event_status,source,event_version,payload_hash,
+                    biz_type,client_account_id,currency,booking_date,value_date,actor)
+                SELECT ?,ref_id,'REVERSED','INTERNAL',1,?,biz_type,client_account_id,currency,?,value_date,?
+                FROM booking_event WHERE event_key=?
+                """,
+                reverseKey,
+                OrderLedger.hash(key, date),
+                date,
+                dev.replica.common.BookScope.actor(),
+                key);
+        if (storno(ref, date, reverseKey).isEmpty()) throw rejected("Missing original adjustment");
     }
 
-    private String systemAccount(String role) {
-        return jdbc.queryForList("SELECT account_id FROM system_account WHERE role = ?", String.class, role)
-                .stream().findFirst()
-                .orElseThrow(() -> rejected("No system account for role " + role));
+    public record Correction(
+            String refId,
+            String component,
+            String targetRole,
+            String maker,
+            String checker,
+            String reason,
+            LocalDate bookingDate) {}
+
+    public record Transfer(
+            long originalTx,
+            String pko,
+            String asset,
+            String fromPosition,
+            String toPosition,
+            BigDecimal contractual,
+            BigDecimal actual) {}
+
+    /** Reclassify a settled charge without changing customer cash or acquisition costs. */
+    @Transactional
+    public List<Transfer> rebook(Correction request, boolean preview) {
+        if (isBlank(request.refId())
+                || isBlank(request.component())
+                || isBlank(request.targetRole())
+                || !List.of("FEE", "EXTERNAL_FEE", "TAX").contains(request.component())
+                || !List.of("FEE_INCOME", "TAX_PAYABLE", "EXTERNAL_PAYABLE")
+                        .contains(request.targetRole())) {
+            throw rejected("Rebook requires a charge and an internal charge role");
+        }
+        if (!preview
+                && (isBlank(request.reason())
+                        || isBlank(request.maker())
+                        || isBlank(request.checker())
+                        || request.maker().strip().equalsIgnoreCase(request.checker().strip()))) {
+            throw rejected("Separate maker, checker and reason required");
+        }
+        LocalDate date =
+                request.bookingDate() == null
+                        ? LocalDate.now(businessClock)
+                        : request.bookingDate();
+        if (date.isAfter(LocalDate.now(businessClock))) throw rejected("Future correction");
+        String ref = request.refId();
+        jdbc.queryForList("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", ref);
+        jdbc.queryForList("SELECT pg_advisory_xact_lock_shared(9182,1)");
+        if (jdbc.queryForObject(
+                """
+                SELECT EXISTS(SELECT FROM legacy_orders_for_review WHERE ref_id=?)
+                    OR NOT EXISTS(SELECT FROM booking_event WHERE ref_id=? AND event_status='BOOKED')
+                """,
+                Boolean.class,
+                ref,
+                ref)) throw rejected("Original settlement required");
+        if (jdbc.queryForObject(
+                """
+                SELECT EXISTS(SELECT FROM position_open_item WHERE ref_id=? AND remaining<>0)
+                    OR EXISTS(SELECT FROM booking_event WHERE ref_id=? AND event_status='REVERSED')
+                """,
+                Boolean.class,
+                ref,
+                ref)) throw rejected("Correction requires a settled active order");
+        List<Transfer> transfers =
+                jdbc.query(
+                        """
+                        SELECT t.tx_id,t.pko_code,p.asset,t.pos_id,d.pos_id,t.contractual_delta,t.actual_delta
+                        FROM booking_tx t JOIN position p ON t.pos_id=p.pos_id
+                        JOIN system_account a ON a.role=?
+                        JOIN position d ON d.account_id=a.account_id AND d.pos_type=a.role AND d.asset=p.asset
+                          AND d.pko_code=t.pko_code AND d.pos_id<>p.pos_id
+                        JOIN position_container c ON c.container_id=d.container_id
+                          AND ? BETWEEN c.valid_from AND coalesce(c.valid_to,'infinity')
+                        WHERE t.ref_id=? AND t.book_kind=? AND t.event_status IN ('TEMP_BOOKED','BOOKED')
+                          AND p.pos_type IN ('FEE_INCOME','TAX_PAYABLE','EXTERNAL_PAYABLE')
+                          AND NOT EXISTS (SELECT FROM position_rebook r WHERE r.original_tx=t.tx_id)
+                        ORDER BY t.pko_code,t.tx_id
+                        """,
+                        (rs, i) ->
+                                new Transfer(
+                                        rs.getLong(1),
+                                        rs.getString(2),
+                                        rs.getString(3),
+                                        rs.getString(4),
+                                        rs.getString(5),
+                                        rs.getBigDecimal(6),
+                                        rs.getBigDecimal(7)),
+                        request.targetRole(),
+                        date,
+                        ref,
+                        request.component());
+        int expected =
+                jdbc.queryForObject(
+                        """
+                        SELECT count(*) FROM booking_tx t JOIN position p USING(pos_id) WHERE t.ref_id=?
+                          AND t.book_kind=? AND t.event_status IN ('TEMP_BOOKED','BOOKED')
+                          AND p.pos_type IN ('FEE_INCOME','TAX_PAYABLE','EXTERNAL_PAYABLE')
+                        """,
+                        Integer.class,
+                        ref,
+                        request.component());
+        if (expected == 0 || transfers.size() != expected)
+            throw rejected("Missing charge, target or already corrected");
+        String previewHash = OrderLedger.hash(transfers);
+        if (preview) {
+            if (dev.replica.common.BookScope.token() != null && !isBlank(request.reason())) {
+                jdbc.update(
+                        """
+                        INSERT INTO rebook_request VALUES(?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                        """,
+                        ref,
+                        request.component(),
+                        request.targetRole(),
+                        date,
+                        dev.replica.common.BookScope.actor(),
+                        request.reason(),
+                        previewHash);
+            }
+            return transfers;
+        }
+        if (dev.replica.common.BookScope.token() != null
+                && !jdbc.queryForObject(
+                        """
+                        SELECT EXISTS(SELECT FROM rebook_request WHERE ref_id=? AND component=? AND target_role=?
+                            AND effective=? AND maker=? AND reason=? AND preview_hash=?)
+                        """,
+                        Boolean.class,
+                        ref,
+                        request.component(),
+                        request.targetRole(),
+                        date,
+                        request.maker(),
+                        request.reason(),
+                        previewHash)) throw rejected("Independent rebook request required");
+        if (dev.replica.common.BookScope.token() != null
+                && !request.checker().equals(dev.replica.common.BookScope.actor()))
+            throw rejected("Checker identity mismatch");
+        String key = java.util.UUID.randomUUID().toString();
+        jdbc.update(
+                """
+                INSERT INTO booking_event(event_key,ref_id,event_status,source,event_version,payload_hash,
+                        biz_type,client_account_id,depot_id,asset_id,currency,booking_date,actor)
+                SELECT ?,ref_id,'REBOOK','INTERNAL',1,?,biz_type,client_account_id,depot_id,asset_id,currency,?,?
+                FROM booking_event WHERE ref_id=? AND event_status='BOOKED' LIMIT 1
+                """,
+                key,
+                OrderLedger.hash(request),
+                date,
+                dev.replica.common.BookScope.actor(),
+                ref);
+        String previous = null;
+        for (Transfer t : transfers) {
+            if (!t.pko().equals(previous)) claimBatch(ref, t.pko(), "REBOOK", key, date);
+            previous = t.pko();
+            var pair =
+                    List.of(
+                            new Line(
+                                    t.fromPosition(),
+                                    t.asset(),
+                                    request.component(),
+                                    t.contractual().negate(),
+                                    t.actual().negate(),
+                                    null),
+                            new Line(
+                                    t.toPosition(),
+                                    t.asset(),
+                                    request.component(),
+                                    t.contractual(),
+                                    t.actual(),
+                                    null));
+            var ids = append(ref, t.pko(), "REBOOK", date, pair, key);
+            jdbc.update(
+                    "INSERT INTO position_rebook VALUES(?,?,?,?,?,?)",
+                    t.originalTx(),
+                    ids.get(0),
+                    ids.get(1),
+                    request.maker(),
+                    request.checker(),
+                    request.reason());
+        }
+        return transfers;
     }
 
     private static void validate(BookingRequest req) {
-        if (isBlank(req.refId()) || isBlank(req.bizType()) || isBlank(req.eventStatus()) || isBlank(req.clientAccountId())) {
+        if (isBlank(req.refId())
+                || isBlank(req.bizType())
+                || isBlank(req.eventStatus())
+                || isBlank(req.clientAccountId())) {
             throw rejected("refId, bizType, eventStatus and clientAccountId are required");
         }
         if (req.amounts() == null) {
             throw rejected("amounts is required");
         }
-        req.amounts().forEach((kind, amount) -> {
-            if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 2
-                    || amount.compareTo(MAX_AMOUNT) >= 0) {
-                throw rejected("Amount for %s must be positive, below 1E17, with at most 2 decimals".formatted(kind));
-            }
-        });
+        req.amounts()
+                .forEach(
+                        (kind, amount) -> {
+                            if (isBlank(kind)
+                                    || amount == null
+                                    || amount.signum() <= 0
+                                    || amount.stripTrailingZeros().scale() > 12
+                                    || amount.compareTo(MAX_AMOUNT) >= 0) {
+                                throw rejected(
+                                        "Amount for %s must be positive, below 1E17, with at most 12 decimals"
+                                                .formatted(kind));
+                            }
+                        });
     }
 
     private static boolean isBlank(String s) {
